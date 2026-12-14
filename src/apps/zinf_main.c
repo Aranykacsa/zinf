@@ -11,6 +11,7 @@
 #include <fcntl.h>
 
 #include "api.h"
+#include "storage.h"
 #include "config.h"
 #include "linux_driver.h"
 #include "ram_driver.h"
@@ -83,27 +84,48 @@ static uint64_t compute_raid_offset(const char *devpath) {
 }
 
 static void wipe_loop_device(const char *dev) {
+    (void)dev;
     if (zinf_ctx->driver == &ram_driver) {
         ram_driver_drop_buffer();
         return;
     }
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd),
-             "dd if=/dev/zero of=%s bs=1M count=5 status=none", dev);
-    system(cmd);
+    /* Re-initialize storage cleanly without invoking an external shell */
+    if (zinf_ctx->is_open) {
+        (void)zinf_close_ctx(zinf_ctx);
+    }
 }
 
 static void reset_zinf(const char *dev) {
     wipe_loop_device(dev);
 
-    zinf_ctx->raid_offset  = compute_raid_offset(dev);
+    zinf_ctx->raid_offset   = compute_raid_offset(dev);
     zinf_ctx->mirror_offset = zinf_ctx->raid_offset;
 
     if (setup_storage(zinf_ctx) != STORAGE_OK) {
         fprintf(stderr, "Storage setup failed\n"); exit(1);
     }
-    if (init_log_sector(zinf_ctx) != STORAGE_OK) {
-        fprintf(stderr, "Log init failed\n"); exit(1);
+    if (zinf_format(zinf_ctx) != STORAGE_OK) {
+        fprintf(stderr, "zinf_format failed\n"); exit(1);
+    }
+}
+
+static const char *status_str(uint8_t rc) {
+    switch (rc) {
+    case STORAGE_OK:                      return "OK";
+    case STORAGE_ERR_PARAM:               return "ERR_PARAM";
+    case STORAGE_ERR_DRIVER:              return "ERR_DRIVER";
+    case STORAGE_ERR_LOG_FULL:            return "ERR_LOG_FULL";
+    case STORAGE_ERR_UNRECOVERABLE:       return "ERR_UNRECOVERABLE";
+    case STORAGE_WARN_DEGRADED:           return "WARN_DEGRADED";
+    case STORAGE_ERR_FULL:                return "ERR_FULL";
+    case STORAGE_ERR_INVALID_FORMAT:      return "ERR_INVALID_FORMAT (not a ZINF volume)";
+    case STORAGE_ERR_CORRUPT:             return "ERR_CORRUPT (damaged metadata)";
+    case STORAGE_ERR_QUEUE_FULL:          return "ERR_QUEUE_FULL";
+    case STORAGE_ERR_CLOSED:              return "ERR_CLOSED";
+    case STORAGE_ERR_NOT_OPEN:            return "ERR_NOT_OPEN";
+    case STORAGE_ERR_UNSUPPORTED_VERSION: return "ERR_UNSUPPORTED_VERSION";
+    case STORAGE_ERR_EOF:                 return "ERR_EOF";
+    default:                              return "ERR_UNKNOWN";
     }
 }
 
@@ -135,6 +157,15 @@ static int parse_u32(const char *s, uint32_t *out) {
     return 1;
 }
 
+static int parse_f32(const char *s, float *out) {
+    if (!s || !*s || !out) return 0;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || *end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
 static int tokenize(char *line, char *argv[], int max_argv) {
     int argc = 0;
     char *p = line;
@@ -152,10 +183,13 @@ static void cli_help(void) {
     printf("Commands:\r\n"
            "  help\r\n"
            "  cfg show\r\n"
+           "  info\r\n"
+           "  scrub\r\n"
            "  storage init\r\n"
-           "  log init\r\n"
+           "  log init [--ring]\r\n"
            "  msg save <0-255>\r\n"
            "  msg test\r\n"
+           "  raid sensor <count> <temp> <humidity>\r\n"
            "  raid sensor <count> <v0> <v1> ...\r\n");
 }
 
@@ -173,9 +207,36 @@ static void cli_cmd_storage_init(void) {
     printf("setup_storage: %u\r\n", (unsigned)rc);
 }
 
-static void cli_cmd_log_init(void) {
-    uint8_t rc = init_log_sector(zinf_ctx);
-    printf("init_log_sector: %u\r\n", (unsigned)rc);
+static void cli_cmd_log_init(int argc, char *argv[]) {
+    int ring = (argc >= 3 && strcmp(argv[2], "--ring") == 0);
+    uint8_t rc = ring ? zinf_format_ring(zinf_ctx) : zinf_format(zinf_ctx);
+    printf("zinf_format(%s): %u (%s)\r\n", ring ? "ring" : "linear", (unsigned)rc, status_str(rc));
+}
+
+static void cli_cmd_info(void) {
+    uint64_t first = 0u;
+    uint64_t committed = zinf_storage_committed_sectors(zinf_ctx, &first);
+    printf("Format version   : v%u\r\n", (unsigned)zinf_ctx->format_version);
+    printf("Open             : %s\r\n", zinf_ctx->is_open ? "yes" : "no");
+    printf("Mode             : %s\r\n",
+           (zinf_ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_MODE) ? "ring" : "linear");
+    printf("Active slot      : %c (%u)\r\n",
+           zinf_ctx->active_ckpt_slot ? 'B' : 'A', (unsigned)zinf_ctx->active_ckpt_slot);
+    printf("Generation       : %llu\r\n", (unsigned long long)zinf_ctx->generation);
+    printf("Boot session     : %u\r\n", (unsigned)zinf_ctx->boot_session);
+    printf("Next seq         : %llu\r\n", (unsigned long long)zinf_ctx->next_seq);
+    printf("Last sector      : %llu\r\n", (unsigned long long)zinf_ctx->last_sector);
+    printf("Committed sects  : %llu (first=%llu)\r\n",
+           (unsigned long long)committed, (unsigned long long)first);
+}
+
+static void cli_cmd_scrub(void) {
+    zinf_scrub_report_t rep;
+    uint8_t rc = zinf_scrub_volume(zinf_ctx, &rep);
+    printf("scrub: rc=%u (%s) checked=%u healthy=%u repaired=%u unrecoverable=%u repair_failed=%u\r\n",
+           (unsigned)rc, status_str(rc),
+           (unsigned)rep.checked, (unsigned)rep.healthy, (unsigned)rep.repaired,
+           (unsigned)rep.unrecoverable, (unsigned)rep.repair_failed);
 }
 
 static void cli_cmd_msg_save(const char *arg) {
@@ -195,38 +256,51 @@ static void cli_cmd_msg_test(void) {
 }
 
 static void cli_cmd_raid_sensor(int argc, char *argv[]) {
-    if (argc < 4) { printf("usage: raid sensor <count> <v0> <v1> ...\r\n"); return; }
+    if (argc < 4) { printf("usage: raid sensor <count> <temp> <humidity> | <v0> <v1> ...\r\n"); return; }
 
     uint32_t count_u32 = 0;
     if (!parse_u32(argv[2], &count_u32)) { printf("invalid count\r\n"); return; }
     if (count_u32 == 0) { printf("count must be > 0\r\n"); return; }
 
-    uint32_t provided = (uint32_t)(argc - 3);
-    if (provided < count_u32) {
-        printf("need %lu values, got %lu\r\n",
-               (unsigned long)count_u32, (unsigned long)provided);
-        return;
-    }
-
-    const uint32_t max_records = (uint32_t)(PAYLOAD_SIZE / SENSOR_WIRE_SIZE);
+    const uint32_t max_records = (uint32_t)((PAYLOAD_SIZE - 2u) / SENSOR_WIRE_SIZE);
     if (count_u32 > max_records) {
         printf("count too big (max %lu per payload)\r\n", (unsigned long)max_records);
         return;
     }
 
-    sensor_t buf[count_u32];
-    for (uint32_t i = 0; i < count_u32; i++) {
-        uint32_t v = 0;
-        if (!parse_u32(argv[3 + i], &v) || v > 255) {
-            printf("invalid value at index %lu\r\n", (unsigned long)i);
+    sensor_t buf[(PAYLOAD_SIZE - 2u) / SENSOR_WIRE_SIZE];
+    uint32_t provided = (uint32_t)(argc - 3);
+
+    /* Shorthand: `raid sensor <count> <temp> <humidity>` fills <count> records */
+    if (provided == 2u && count_u32 > 2u) {
+        float temp = 0.0f, hum = 0.0f;
+        if (!parse_f32(argv[3], &temp) || !parse_f32(argv[4], &hum)) {
+            printf("invalid float values\r\n");
             return;
         }
-        buf[i].temp     = (float)v;
-        buf[i].humidity = (float)v;
+        for (uint32_t i = 0; i < count_u32; i++) {
+            buf[i].temp     = temp;
+            buf[i].humidity = hum;
+        }
+    } else {
+        if (provided < count_u32) {
+            printf("need %lu values, got %lu\r\n",
+                   (unsigned long)count_u32, (unsigned long)provided);
+            return;
+        }
+        for (uint32_t i = 0; i < count_u32; i++) {
+            float v = 0.0f;
+            if (!parse_f32(argv[3 + i], &v)) {
+                printf("invalid value at index %lu\r\n", (unsigned long)i);
+                return;
+            }
+            buf[i].temp     = v;
+            buf[i].humidity = v;
+        }
     }
 
     uint8_t rc = raid_sensor_values(zinf_ctx, buf, (size_t)count_u32);
-    printf("raid_sensor_values: %u\r\n", (unsigned)rc);
+    printf("raid_sensor_values: %u (%s)\r\n", (unsigned)rc, status_str(rc));
 }
 
 static void cli_process_line(const char *line_in) {
@@ -242,10 +316,14 @@ static void cli_process_line(const char *line_in) {
     if (strcmp(argv[0], "help") == 0) { cli_help(); }
     else if (strcmp(argv[0], "cfg") == 0 && argc >= 2 && strcmp(argv[1], "show") == 0)
         cli_cfg_show();
+    else if (strcmp(argv[0], "info") == 0)
+        cli_cmd_info();
+    else if (strcmp(argv[0], "scrub") == 0)
+        cli_cmd_scrub();
     else if (strcmp(argv[0], "storage") == 0 && argc >= 2 && strcmp(argv[1], "init") == 0)
         cli_cmd_storage_init();
     else if (strcmp(argv[0], "log") == 0 && argc >= 2 && strcmp(argv[1], "init") == 0)
-        cli_cmd_log_init();
+        cli_cmd_log_init(argc, argv);
     else if (strcmp(argv[0], "msg") == 0) {
         if      (argc >= 2 && strcmp(argv[1], "test") == 0) cli_cmd_msg_test();
         else if (argc >= 3 && strcmp(argv[1], "save") == 0) cli_cmd_msg_save(argv[2]);
@@ -288,40 +366,59 @@ static int run_fill(const char *dev) {
         fprintf(stderr, "Failed to setup storage for %s\n", dev);
         return 1;
     }
+    uint8_t orc = zinf_open(zinf_ctx);
+    if (orc != STORAGE_OK) {
+        fprintf(stderr, "Cannot open ZINF volume on %s: rc=%u (%s)\n"
+                        "Hint: run 'zinf format %s' first.\n",
+                dev, (unsigned)orc, status_str(orc), dev);
+        (void)zinf_close_ctx(zinf_ctx);
+        return 1;
+    }
 
     printf("Filling %s with synthetic sensor data until full...\n", dev);
 
-    uint64_t start_sector = 0;
-    get_last_sector(zinf_ctx, &start_sector);
-    printf("Starting from logical sector: %llu (RAID offset: %llu)\n", 
-           (unsigned long long)start_sector, (unsigned long long)zinf_ctx->mirror_offset);
-    
-    const int max_records = (int)(PAYLOAD_SIZE / SENSOR_WIRE_SIZE);
-    sensor_t sensors[max_records];
+    uint64_t start_sector = zinf_ctx->last_sector;
+    uint64_t ring_cap     = zinf_storage_ring_capacity(zinf_ctx);
+    int      is_ring      = ((zinf_ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_MODE) != 0u);
+    printf("Starting from logical sector: %llu (RAID offset: %llu, mode: %s)\n",
+           (unsigned long long)start_sector,
+           (unsigned long long)zinf_ctx->mirror_offset,
+           is_ring ? "ring" : "linear");
+
+    const int max_records = (int)((PAYLOAD_SIZE - 2u) / SENSOR_WIRE_SIZE);
+    sensor_t sensors[(PAYLOAD_SIZE - 2u) / SENSOR_WIRE_SIZE];
     uint32_t tick = 0;
     uint64_t total_records = 0;
+    uint64_t sectors_written = 0;
 
     while (1) {
+        if (is_ring && sectors_written >= ring_cap) {
+            break; /* Filled one full ring pass */
+        }
         for (int i = 0; i < max_records; i++) {
             sensor_generate(&sensors[i], tick++);
         }
-        
+
         uint8_t rc = raid_sensor_values(zinf_ctx, sensors, (size_t)max_records);
-        
+
         if (rc == STORAGE_ERR_FULL) {
             break;
         } else if (rc != STORAGE_OK && rc != STORAGE_WARN_DEGRADED) {
-            fprintf(stderr, "\nWrite error rc=%u at record %llu\n", rc, (unsigned long long)total_records);
+            fprintf(stderr, "\nWrite error rc=%u (%s) at record %llu\n",
+                    (unsigned)rc, status_str(rc), (unsigned long long)total_records);
+            (void)zinf_close_ctx(zinf_ctx);
             return 1;
         }
-        
-        total_records += max_records;
-        if (total_records % 1260 == 0) { // Approx every 20 sectors
+
+        sectors_written++;
+        total_records += (uint64_t)max_records;
+        if (total_records % 1260 == 0) {
             printf("\rWritten %llu records...", (unsigned long long)total_records);
             fflush(stdout);
         }
     }
 
+    (void)zinf_close_ctx(zinf_ctx);
     printf("\nDone. Total records written: %llu\n", (unsigned long long)total_records);
     return 0;
 }
@@ -330,26 +427,32 @@ static void print_usage(const char *argv0) {
     printf("Usage: %s <command> [device] [options]\n"
            "\n"
            "Commands:\n"
-           "  format <device>       Format a device or image as ZINF\n"
-           "  info   <device>       Show ZINF partition geometry\n"
-           "  fill   [device]       Fill device with synthetic data until full\n"
-           "  bench  [device]       Throughput/latency benchmark (CSV to stdout)\n"
-           "  shell  [device]       Interactive command shell\n"
-           "  help                  Show this help\n"
+           "  format <device> [--ring]  Format a device or image as ZINF v5 (linear or ring)\n"
+           "  info   <device>           Inspect on-disk ZINF volume metadata (read-only)\n"
+           "  scrub  <device>           Verify and repair all committed mirrors on device\n"
+           "  export <device> [args...] Export records via headless zinf-export (CSV/JSONL/Parquet)\n"
+           "  fill   [device]           Fill an opened device with synthetic data\n"
+           "  bench  [device]           Throughput/latency benchmark (CSV to stdout)\n"
+           "  shell  [device]           Interactive command shell\n"
+           "  help                      Show this help\n"
            "\n"
-           "Flag:\n"
+           "Flags:\n"
            "  -d <device>   Equivalent to passing device positionally\n"
            "                (default: /dev/loop0)\n"
            "  -R            Use RAM mock driver\n"
+           "  --ring        Format in circular/ring overwrite mode\n"
            "  --random-payload\n"
            "  --jitter <us>\n"
            "  --pre-degraded <count>\n"
            "\n"
            "Examples:\n"
            "  sudo %s format /dev/sdb\n"
+           "  sudo %s format /dev/sdb --ring\n"
            "  %s info /dev/sdb\n"
+           "  sudo %s scrub /dev/sdb\n"
+           "  %s export /dev/sdb --schema zinf.yaml --format parquet --out dump.parquet\n"
            "  sudo %s bench /dev/sdb > results.csv\n",
-           argv0, argv0, argv0, argv0);
+           argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 static void join_argv(char *out, size_t out_sz, int argc, char **argv, int start) {
@@ -366,35 +469,118 @@ static void join_argv(char *out, size_t out_sz, int argc, char **argv, int start
 }
 
 /* =========================================================
-   Reader
+   Reader / Info (strictly read-only inspection of on-disk metadata)
    ========================================================= */
 
-static uint64_t detect_total_sectors(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
-    long sz = ftell(f);
-    fclose(f);
-    return (sz <= 0) ? 0 : (uint64_t)sz / (uint64_t)SECTOR_SIZE;
+static int run_reader(const char *img) {
+    zinf_ctx->raid_offset = compute_raid_offset(img);
+    uint8_t rc = setup_storage(zinf_ctx);
+    if (rc != STORAGE_OK) {
+        fprintf(stderr, "Cannot open '%s' (setup_storage rc=%u: %s)\n",
+                img, (unsigned)rc, status_str(rc));
+        return 1;
+    }
+    rc = zinf_open_readonly(zinf_ctx);
+    if (rc != STORAGE_OK) {
+        fprintf(stderr, "Cannot read ZINF volume on '%s' (rc=%u: %s)\n",
+                img, (unsigned)rc, status_str(rc));
+        (void)zinf_close_ctx(zinf_ctx);
+        return 1;
+    }
+
+    uint64_t total     = zinf_ctx->driver->total_sectors;
+    uint64_t ring_cap  = zinf_storage_ring_capacity(zinf_ctx);
+    uint64_t first     = 0u;
+    uint64_t committed = zinf_storage_committed_sectors(zinf_ctx, &first);
+    double   fill_pct  = (ring_cap > 0u) ? (100.0 * (double)committed / (double)ring_cap) : 0.0;
+    int      is_ring   = ((zinf_ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_MODE) != 0u);
+    int      wrapped   = ((zinf_ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_WRAPPED) != 0u);
+
+    printf("Device         : %s\n", img);
+    printf("Format version : v%u%s\n",
+           (unsigned)zinf_ctx->format_version,
+           (zinf_ctx->format_version == META_FORMAT_VER_V4) ? " (legacy read-only)" : "");
+    printf("Write mode     : %s%s\n",
+           is_ring ? "ring (circular overwrite)" : "linear (stop when full)",
+           wrapped ? " [WRAPPED]" : "");
+    if (zinf_ctx->format_version == META_FORMAT_VER) {
+        printf("Checkpoint     : Slot %c (generation=%llu)\n",
+               zinf_ctx->active_ckpt_slot ? 'B' : 'A',
+               (unsigned long long)zinf_ctx->generation);
+        printf("Boot session   : %u\n", (unsigned)zinf_ctx->boot_session);
+        printf("Next sequence  : %llu\n", (unsigned long long)zinf_ctx->next_seq);
+        if (is_ring) {
+            printf("Ring wraps     : %u\n", (unsigned)zinf_ctx->ring_wraps);
+            printf("Tail sector    : %llu\n", (unsigned long long)zinf_ctx->tail_sector);
+        }
+    }
+    printf("Sector size    : %u\n", (unsigned)zinf_ctx->sector_size);
+    printf("Payload size   : %u\n", (unsigned)PAYLOAD_SIZE);
+    printf("Metadata sects : %u\n", (unsigned)zinf_ctx->metadata_sectors);
+    printf("Mirrors        : %u\n", (unsigned)zinf_ctx->mirror_count);
+    printf("RAID offset    : %llu\n", (unsigned long long)zinf_ctx->mirror_offset);
+    printf("Total sectors  : %llu\n", (unsigned long long)total);
+    printf("Usable logical : %llu\n", (unsigned long long)ring_cap);
+    printf("Committed      : %llu (first=%llu, last=%llu, %.1f%%)\n",
+           (unsigned long long)committed,
+           (unsigned long long)first,
+           (unsigned long long)zinf_ctx->last_sector,
+           fill_pct);
+    printf("Message log    : %u / %u bytes\n",
+           (unsigned)zinf_ctx->msg_write_pos,
+           (unsigned)zinf_msg_log_capacity(zinf_ctx));
+
+    (void)zinf_close_ctx(zinf_ctx);
+    return 0;
 }
 
-static int run_reader(const char *img) {
-    uint64_t total = detect_total_sectors(img);
-    if (total == 0) { printf("Could not read '%s'.\n", img); return 1; }
-    uint64_t meta = zinf_ctx->metadata_sectors ? zinf_ctx->metadata_sectors : (uint64_t)ZINF_METADATA_SECTORS;
-    uint64_t usable = (total > meta) ? (total - meta) : 0;
-    uint64_t offset = (zinf_ctx->mirror_count > 0)
-                      ? (usable / zinf_ctx->mirror_count) : 0;
-    printf("Image          : %s\n",      img);
-    printf("Format version : v%u\n",     (unsigned)META_FORMAT_VER);
-    printf("Sector size    : %u\n",      (unsigned)SECTOR_SIZE);
-    printf("Payload size   : %u\n",      (unsigned)PAYLOAD_SIZE);
-    printf("Metadata sects : %llu\n",    (unsigned long long)meta);
-    printf("Mirrors        : %u\n",      (unsigned)zinf_ctx->mirror_count);
-    printf("Total sectors  : %llu\n",    (unsigned long long)total);
-    printf("Usable sectors : %llu\n",    (unsigned long long)usable);
-    printf("RAID offset    : %llu\n",    (unsigned long long)offset);
-    return 0;
+static int run_scrub(const char *dev) {
+    zinf_ctx->raid_offset = compute_raid_offset(dev);
+    uint8_t rc = setup_storage(zinf_ctx);
+    if (rc != STORAGE_OK) {
+        fprintf(stderr, "setup_storage failed (%u: %s)\n", (unsigned)rc, status_str(rc));
+        return 1;
+    }
+    rc = zinf_open(zinf_ctx);
+    if (rc != STORAGE_OK) {
+        fprintf(stderr, "zinf_open failed (%u: %s)\n", (unsigned)rc, status_str(rc));
+        (void)zinf_close_ctx(zinf_ctx);
+        return 1;
+    }
+
+    zinf_scrub_report_t report;
+    rc = zinf_scrub_volume(zinf_ctx, &report);
+    (void)zinf_close_ctx(zinf_ctx);
+    if (rc != STORAGE_OK) {
+        fprintf(stderr, "zinf_scrub_volume failed (%u: %s)\n", (unsigned)rc, status_str(rc));
+        return 1;
+    }
+
+    printf("Scrub complete on %s:\n", dev);
+    printf("  Checked       : %u\n", (unsigned)report.checked);
+    printf("  Healthy       : %u\n", (unsigned)report.healthy);
+    printf("  Repaired      : %u\n", (unsigned)report.repaired);
+    printf("  Unrecoverable : %u\n", (unsigned)report.unrecoverable);
+    printf("  Repair failed : %u\n", (unsigned)report.repair_failed);
+    return (report.unrecoverable > 0u || report.repair_failed > 0u) ? 2 : 0;
+}
+
+static int run_export_proxy(int argc, char **argv, int mode_idx) {
+    /* Forward `zinf export <args...>` to the shared Rust `zinf-export` binary */
+    int extra = argc - (mode_idx + 1);
+    char **exec_argv = (char **)calloc((size_t)(extra + 3), sizeof(char *));
+    if (!exec_argv) return 1;
+    exec_argv[0] = "zinf-export";
+    exec_argv[1] = "export";
+    for (int i = 0; i < extra; i++) {
+        exec_argv[2 + i] = argv[mode_idx + 1 + i];
+    }
+    exec_argv[2 + extra] = NULL;
+    execvp("zinf-export", exec_argv);
+    free(exec_argv);
+    fprintf(stderr, "Could not execute 'zinf-export' from PATH.\n"
+                    "Build and install it from crates/zinf-export (cargo build --release -p zinf-export).\n");
+    return 127;
 }
 
 /* =========================================================
@@ -470,24 +656,28 @@ static int run_benchmark(int random_payload, int jitter_us, int pre_degraded) {
    Format
    ========================================================= */
 
-static int run_format(const char *dev) {
-    printf("Formatting %s as ZINF v%u...\n", dev, (unsigned)META_FORMAT_VER);
+static int run_format(const char *dev, int ring_mode) {
+    printf("Formatting %s as ZINF v%u (%s)...\n",
+           dev, (unsigned)META_FORMAT_VER, ring_mode ? "ring" : "linear");
     zinf_ctx->raid_offset = compute_raid_offset(dev);
     uint8_t rc = setup_storage(zinf_ctx);
     if (rc != STORAGE_OK) {
-        fprintf(stderr, "setup_storage failed (%u)\n", (unsigned)rc);
+        fprintf(stderr, "setup_storage failed (%u: %s)\n", (unsigned)rc, status_str(rc));
         return 1;
     }
-    rc = zinf_format(zinf_ctx);
+    rc = ring_mode ? zinf_format_ring(zinf_ctx) : zinf_format(zinf_ctx);
     if (rc != STORAGE_OK) {
-        fprintf(stderr, "zinf_format failed (%u)\n", (unsigned)rc);
+        fprintf(stderr, "zinf_format failed (%u: %s)\n", (unsigned)rc, status_str(rc));
+        (void)zinf_close_ctx(zinf_ctx);
         return 1;
     }
-    printf("Done. %s is now a ZINF v%u partition (metadata=%u, mirrors=%u, offset=%llu).\n",
+    printf("Done. %s is now a ZINF v%u %s partition (metadata=%u, mirrors=%u, offset=%llu).\n",
            dev, (unsigned)META_FORMAT_VER,
+           ring_mode ? "ring" : "linear",
            (unsigned)zinf_ctx->metadata_sectors,
            (unsigned)zinf_ctx->mirror_count,
            (unsigned long long)zinf_ctx->mirror_offset);
+    (void)zinf_close_ctx(zinf_ctx);
     return 0;
 }
 
@@ -500,14 +690,19 @@ static void cli_init_storage(void) {
     if (setup_storage(zinf_ctx) != STORAGE_OK) {
         fprintf(stderr, "setup_storage failed (need sudo?)\n"); exit(1);
     }
+    uint8_t orc = zinf_open(zinf_ctx);
+    if (orc != STORAGE_OK && orc != STORAGE_ERR_INVALID_FORMAT) {
+        fprintf(stderr, "Warning: zinf_open returned %u (%s)\n", (unsigned)orc, status_str(orc));
+    }
 }
 
 static int run_cli_interactive(void) {
     cli_init_storage();
-    printf("ZINF CLI. Type 'help'.\n");
+    printf("ZINF CLI (%s). Type 'help'.\n", g_device);
     cli_prompt(); fflush(stdout);
     int c;
     while ((c = getchar()) != EOF) { cli_rx_char((char)c); fflush(stdout); }
+    (void)zinf_close_ctx(zinf_ctx);
     return 0;
 }
 
@@ -516,6 +711,7 @@ static int run_cli_one_shot(int argc, char **argv, int start) {
     char line[512];
     join_argv(line, sizeof(line), argc, argv, start);
     cli_process_line(line);
+    (void)zinf_close_ctx(zinf_ctx);
     return 0;
 }
 
@@ -528,7 +724,13 @@ int main(int argc, char **argv) {
     int jitter_us = 0;
     int pre_degraded = 0;
     int use_ram = 0;
+    int ring_mode = 0;
     int mode_idx = -1;
+
+    /* Handle `export` early so subcommand flags pass through untouched */
+    if (argc >= 2 && strcmp(argv[1], "export") == 0) {
+        return run_export_proxy(argc, argv, 1);
+    }
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
@@ -539,6 +741,8 @@ int main(int argc, char **argv) {
             jitter_us = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--pre-degraded") == 0 && i + 1 < argc) {
             pre_degraded = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--ring") == 0) {
+            ring_mode = 1;
         } else if (strcmp(argv[i], "-R") == 0) {
             use_ram = 1;
         } else if (mode_idx == -1) {
@@ -557,24 +761,53 @@ int main(int argc, char **argv) {
     if (mode_idx == -1) { print_usage(argv[0]); return 0; }
 
     const char *mode = argv[mode_idx];
-    if (strcmp(mode, "bench") == 0) return run_benchmark(random_payload, jitter_us, pre_degraded);
+    const char *pos_dev = NULL;
+    for (int i = mode_idx + 1; i < argc; i++) {
+        if (argv[i][0] == '-') {
+            if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--jitter") == 0 ||
+                 strcmp(argv[i], "--pre-degraded") == 0) && i + 1 < argc) {
+                i++;
+            }
+            continue;
+        }
+        pos_dev = argv[i];
+        break;
+    }
+    const char *dev = pos_dev ? pos_dev : g_device;
+
+    if (strcmp(mode, "bench") == 0) {
+        g_device = dev;
+        if (!use_ram) linux_driver_set_path(dev);
+        return run_benchmark(random_payload, jitter_us, pre_degraded);
+    }
     if (strcmp(mode, "fill") == 0) {
-        const char *dev = (argc > mode_idx + 1) ? argv[mode_idx + 1] : g_device;
+        g_device = dev;
         if (!use_ram) linux_driver_set_path(dev);
         return run_fill(dev);
     }
     if (strcmp(mode, "format") == 0) {
-        const char *dev = (argc > mode_idx + 1) ? argv[mode_idx + 1] : g_device;
+        g_device = dev;
         if (!use_ram) linux_driver_set_path(dev);
-        return run_format(dev);
+        return run_format(dev, ring_mode);
     }
     if (strcmp(mode, "info") == 0) {
-        const char *dev = (argc > mode_idx + 1) ? argv[mode_idx + 1] : g_device;
+        g_device = dev;
         if (!use_ram) linux_driver_set_path(dev);
         return run_reader(dev);
     }
-    if (strcmp(mode, "shell") == 0 || strcmp(mode, "cli") == 0)
+    if (strcmp(mode, "scrub") == 0) {
+        g_device = dev;
+        if (!use_ram) linux_driver_set_path(dev);
+        return run_scrub(dev);
+    }
+    if (strcmp(mode, "export") == 0) {
+        return run_export_proxy(argc, argv, mode_idx);
+    }
+    if (strcmp(mode, "shell") == 0 || strcmp(mode, "cli") == 0) {
+        g_device = dev;
+        if (!use_ram) linux_driver_set_path(dev);
         return run_cli_interactive();
+    }
     if (strcmp(mode, "help") == 0 || strcmp(mode, "--help") == 0) {
         print_usage(argv[0]);
         return 0;

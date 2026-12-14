@@ -42,7 +42,7 @@
    log_sector+0 (Slot A) and log_sector+1 (Slot B), each CRC32-protected:
      [0..3]    Magic bytes: 'Z' 'I' 'N' 'F'  (0x5A 0x49 0x4E 0x46)
      [4..5]    Format version: 5 (uint16 LE)
-     [6..7]    Flags (uint16 LE; bit 0 = inline message log)
+     [6..7]    Flags (uint16 LE; bit 0 = inline msg, bit 1 = ring mode, bit 2 = ring wrapped)
      [8..15]   generation       (uint64 LE, monotonic, >= 1)
      [16..23]  last_sector      (uint64 LE, last committed logical LBA)
      [24..27]  boot_session     (uint32 LE, incremented on write session)
@@ -52,7 +52,8 @@
      [48]      mirror_count     (uint8)
      [49]      metadata_sectors (uint8, >= 2)
      [50..51]  msg_write_pos    (uint16 LE)
-     [52..63]  reserved (zero)
+     [52..55]  ring_wraps       (uint32 LE, 0 in linear mode)
+     [56..63]  tail_sector      (uint64 LE, oldest valid logical LBA when wrapped, else 0)
      [64..S-5] inline message log (when metadata_sectors == 2)
      [S-4..S-1] CRC32 over [0..S-5] (uint32 LE)
    When metadata_sectors > 2, sectors [log_sector+2 .. log_sector+metadata_sectors-1]
@@ -68,23 +69,29 @@
 #define META_MAGIC_SIZE           8u     /* 4 magic + 2 version + 2 reserved/flags */
 
 /* Format v5 checkpoint field offsets */
-#define ZINF_CKPT_SLOTS           2u
-#define ZINF_CKPT_HDR_SIZE        64u
-#define ZINF_CKPT_INLINE_MSG_CAP  (SECTOR_SIZE - ZINF_CKPT_HDR_SIZE - 4u)
-#define ZINF_CKPT_FLAG_MSG_INLINE 0x0001u
-#define ZINF_CKPT_OFF_MAGIC       0u
-#define ZINF_CKPT_OFF_VERSION     4u
-#define ZINF_CKPT_OFF_FLAGS       6u
-#define ZINF_CKPT_OFF_GENERATION  8u
-#define ZINF_CKPT_OFF_LAST_SECT   16u
-#define ZINF_CKPT_OFF_BOOT_SESS   24u
-#define ZINF_CKPT_OFF_SECTOR_SZ   28u
-#define ZINF_CKPT_OFF_MIRROR_OFF  32u
-#define ZINF_CKPT_OFF_NEXT_SEQ    40u
-#define ZINF_CKPT_OFF_MIRROR_CNT  48u
-#define ZINF_CKPT_OFF_META_SECTS  49u
-#define ZINF_CKPT_OFF_MSG_POS     50u
-#define ZINF_CKPT_OFF_MSG_INLINE  64u
+#define ZINF_CKPT_SLOTS            2u
+#define ZINF_CKPT_HDR_SIZE         64u
+#define ZINF_CKPT_INLINE_MSG_CAP   (SECTOR_SIZE - ZINF_CKPT_HDR_SIZE - 4u)
+#define ZINF_CKPT_FLAG_MSG_INLINE  0x0001u
+#define ZINF_CKPT_FLAG_RING_MODE   0x0002u
+#define ZINF_CKPT_FLAG_RING_WRAPPED 0x0004u
+#define ZINF_FMT_LINEAR            0x0000u
+#define ZINF_FMT_RING              ZINF_CKPT_FLAG_RING_MODE
+#define ZINF_CKPT_OFF_MAGIC        0u
+#define ZINF_CKPT_OFF_VERSION      4u
+#define ZINF_CKPT_OFF_FLAGS        6u
+#define ZINF_CKPT_OFF_GENERATION   8u
+#define ZINF_CKPT_OFF_LAST_SECT    16u
+#define ZINF_CKPT_OFF_BOOT_SESS    24u
+#define ZINF_CKPT_OFF_SECTOR_SZ    28u
+#define ZINF_CKPT_OFF_MIRROR_OFF   32u
+#define ZINF_CKPT_OFF_NEXT_SEQ     40u
+#define ZINF_CKPT_OFF_MIRROR_CNT   48u
+#define ZINF_CKPT_OFF_META_SECTS   49u
+#define ZINF_CKPT_OFF_MSG_POS      50u
+#define ZINF_CKPT_OFF_RING_WRAPS   52u
+#define ZINF_CKPT_OFF_TAIL_SECT    56u
+#define ZINF_CKPT_OFF_MSG_INLINE   64u
 
 /* Data sector header bytes */
 #define ZINF_HDR_LEGACY_SENSOR    0x01u
@@ -142,6 +149,8 @@
 #define STORAGE_ERR_NOT_OPEN      11u
 /* Recognizable ZINF header with unsupported/legacy version for embedded open */
 #define STORAGE_ERR_UNSUPPORTED_VERSION 12u
+/* Embedded reader reached end of committed records */
+#define STORAGE_ERR_EOF           13u
 
 /* Driver return codes */
 #define DRIVER_OK        0
@@ -159,6 +168,7 @@ typedef struct sensor_t {
     float humidity;
 } sensor_t;
 size_t sensor_t_to_wire(uint8_t *out, const sensor_t *s);
+bool   sensor_t_from_wire(const uint8_t *in, size_t in_len, sensor_t *out);
 
 /* =========================
    Runtime context
@@ -185,6 +195,9 @@ typedef struct zinf_ctx_t {
     uint64_t         next_seq;         /* next global record sequence number     */
     uint32_t         boot_session;     /* current write boot session ID          */
     uint16_t         msg_write_pos;    /* cached message log write position      */
+    uint16_t         ckpt_flags;       /* active Format v5 checkpoint flags      */
+    uint32_t         ring_wraps;       /* circular overwrite wrap counter        */
+    uint64_t         tail_sector;      /* oldest valid LBA when ring wrapped     */
 } zinf_ctx_t;
 
 /* Default global instance (set by platform file) */

@@ -453,13 +453,6 @@ uint8_t zinf_process(zinf_logger_t *log) {
         log->active_degraded        = 0u;
         log->active_next_seq_cursor = log->ctx->next_seq;
 
-        if (log->ctx->last_sector == UINT64_MAX) {
-            finish_active_batch(log, (uint8_t)ZINF_BATCH_FAILED, STORAGE_ERR_FULL, 0u);
-            unlock_io(log);
-            return STORAGE_OK;
-        }
-        log->active_base_lba = log->ctx->last_sector + 1u;
-
         size_t sectors_needed = count_sectors_for_active_batch(log);
         if (sectors_needed == 0u) {
             finish_active_batch(log, (uint8_t)ZINF_BATCH_COMMITTED, STORAGE_OK, 0u);
@@ -467,25 +460,60 @@ uint8_t zinf_process(zinf_logger_t *log) {
             return STORAGE_OK;
         }
 
-        uint8_t brc = zinf_storage_bounds_check(log->ctx, log->active_base_lba, sectors_needed);
+        uint8_t brc = zinf_storage_plan_write(log->ctx, sectors_needed, &log->active_plan);
         if (brc != STORAGE_OK) {
             /* Medium full: preserve existing measurements, fail this batch with STORAGE_ERR_FULL */
             finish_active_batch(log, (uint8_t)ZINF_BATCH_FAILED, brc, 0u);
             unlock_io(log);
             return STORAGE_OK;
         }
+        log->active_base_lba = log->active_plan.first_lba;
 
         if (pack_next_sector(log) == 0u) {
             finish_active_batch(log, (uint8_t)ZINF_BATCH_FAILED, STORAGE_ERR_PARAM, 0u);
             unlock_io(log);
             return STORAGE_OK;
         }
-        log->fsm = ZINF_FSM_WRITE_MIRROR;
+        log->fsm = log->active_plan.needs_retire ? ZINF_FSM_RETIRE_CKPT : ZINF_FSM_WRITE_MIRROR;
     }
 
     switch (log->fsm) {
+    case ZINF_FSM_RETIRE_CKPT: {
+        /* Barrier 0a (ring overwrite): publish retire checkpoint before touching old data LBAs */
+        uint8_t crc = zinf_storage_write_checkpoint_ex(
+            log->ctx, log->active_plan.retire_last, log->ctx->next_seq,
+            log->active_plan.retire_flags, log->ctx->ring_wraps,
+            log->active_plan.retire_tail,
+            &log->pending_ckpt_slot, &log->pending_ckpt_gen);
+        if (crc != STORAGE_OK) {
+            finish_active_batch(log, (uint8_t)ZINF_BATCH_FAILED, crc, 0u);
+            unlock_io(log);
+            return STORAGE_OK;
+        }
+        log->fsm = ZINF_FSM_SYNC_RETIRE;
+        break;
+    }
+
+    case ZINF_FSM_SYNC_RETIRE: {
+        /* Barrier 0b: sync retire checkpoint so old LBAs are durably retired before overwrite */
+        uint8_t src = zinf_storage_sync(log->ctx);
+        if (src != STORAGE_OK) {
+            finish_active_batch(log, (uint8_t)ZINF_BATCH_FAILED, src, 0u);
+            unlock_io(log);
+            return STORAGE_OK;
+        }
+        zinf_storage_finalize_checkpoint_ex(
+            log->ctx, log->pending_ckpt_slot, log->pending_ckpt_gen,
+            log->active_plan.retire_last, log->ctx->next_seq,
+            log->active_plan.retire_flags, log->ctx->ring_wraps,
+            log->active_plan.retire_tail);
+        log->fsm = ZINF_FSM_WRITE_MIRROR;
+        break;
+    }
+
     case ZINF_FSM_WRITE_MIRROR: {
-        uint64_t logical_lba = log->active_base_lba + log->active_sector_idx;
+        uint64_t logical_lba = zinf_storage_plan_lba(
+            log->ctx, &log->active_plan, (size_t)log->active_sector_idx);
 
         /* Skip blacklisted mirrors without wasting an I/O turn */
         while (log->active_mirror < log->ctx->mirror_count) {
@@ -545,15 +573,17 @@ uint8_t zinf_process(zinf_logger_t *log) {
             unlock_io(log);
             return STORAGE_OK;
         }
-        log->pending_new_last = log->active_base_lba + log->active_sector_idx - 1u;
+        log->pending_new_last = log->active_plan.final_last;
         log->pending_new_seq  = log->ctx->next_seq + (uint64_t)log->active_done_recs;
         log->fsm = ZINF_FSM_WRITE_CKPT;
         break;
     }
 
     case ZINF_FSM_WRITE_CKPT: {
-        uint8_t crc = zinf_storage_write_next_checkpoint(
+        uint8_t crc = zinf_storage_write_checkpoint_ex(
             log->ctx, log->pending_new_last, log->pending_new_seq,
+            log->active_plan.final_flags, log->active_plan.final_wraps,
+            log->active_plan.final_tail,
             &log->pending_ckpt_slot, &log->pending_ckpt_gen);
         if (crc != STORAGE_OK) {
             finish_active_batch(log, (uint8_t)ZINF_BATCH_FAILED, crc, 0u);
@@ -572,9 +602,11 @@ uint8_t zinf_process(zinf_logger_t *log) {
             unlock_io(log);
             return STORAGE_OK;
         }
-        zinf_storage_finalize_checkpoint(
+        zinf_storage_finalize_checkpoint_ex(
             log->ctx, log->pending_ckpt_slot, log->pending_ckpt_gen,
-            log->pending_new_last, log->pending_new_seq);
+            log->pending_new_last, log->pending_new_seq,
+            log->active_plan.final_flags, log->active_plan.final_wraps,
+            log->active_plan.final_tail);
 
         uint8_t term_status = log->active_degraded ? STORAGE_WARN_DEGRADED : STORAGE_OK;
         finish_active_batch(log, (uint8_t)ZINF_BATCH_COMMITTED, term_status, log->active_done_recs);
@@ -631,4 +663,81 @@ uint8_t zinf_close(zinf_logger_t *log) {
     unlock_irq(log, key);
 
     return rc;
+}
+
+uint8_t zinf_logger_reopen(zinf_logger_t *log, zinf_ctx_t *ctx) {
+    if (!log || !ctx || !ctx->driver) return STORAGE_ERR_PARAM;
+    if (!ctx->is_open) return STORAGE_ERR_NOT_OPEN;
+    if (ctx->format_version != META_FORMAT_VER) return STORAGE_ERR_UNSUPPORTED_VERSION;
+
+    lock_io(log);
+    uint32_t key = lock_irq(log);
+    if (!log->closed && (log->pending_count > 0u || log->fsm != ZINF_FSM_IDLE)) {
+        unlock_irq(log, key);
+        unlock_io(log);
+        return STORAGE_ERR_PARAM;
+    }
+    log->ctx           = ctx;
+    log->ring_head     = 0u;
+    log->ring_tail     = 0u;
+    log->ring_used     = 0u;
+    log->pending_head  = 0u;
+    log->pending_count = 0u;
+    log->open_batch_id = 0u;
+    log->closing       = 0u;
+    log->closed        = 0u;
+    log->fsm           = ZINF_FSM_IDLE;
+    log->active_id     = 0u;
+    unlock_irq(log, key);
+    unlock_io(log);
+    return STORAGE_OK;
+}
+
+/* -----------------------------------------------------------------------
+   Card hot-swap / re-mount monitor
+   ----------------------------------------------------------------------- */
+
+uint8_t zinf_media_monitor_init(zinf_media_monitor_t *mon, zinf_ctx_t *ctx,
+                                zinf_logger_t *logger,
+                                bool (*card_present)(void *user_ctx),
+                                void *user_ctx,
+                                bool auto_format_if_blank,
+                                uint16_t format_flags) {
+    if (!mon || !ctx || !card_present) return STORAGE_ERR_PARAM;
+    memset(mon, 0, sizeof(*mon));
+    mon->ctx                  = ctx;
+    mon->logger               = logger;
+    mon->card_present         = card_present;
+    mon->user_ctx             = user_ctx;
+    mon->auto_format_if_blank = auto_format_if_blank;
+    mon->format_flags         = format_flags;
+    mon->was_present          = card_present(user_ctx);
+    mon->last_status          = STORAGE_OK;
+    return STORAGE_OK;
+}
+
+zinf_media_event_t zinf_media_poll(zinf_media_monitor_t *mon) {
+    if (!mon || !mon->ctx || !mon->card_present) return ZINF_MEDIA_UNCHANGED;
+
+    bool present = mon->card_present(mon->user_ctx);
+    if (present == mon->was_present) {
+        return ZINF_MEDIA_UNCHANGED;
+    }
+
+    mon->was_present = present;
+
+    if (!present) {
+        if (mon->logger && !mon->logger->closed) {
+            (void)zinf_close(mon->logger);
+        }
+        mon->last_status = zinf_close_ctx(mon->ctx);
+        return ZINF_MEDIA_REMOVED;
+    }
+
+    uint8_t rc = zinf_remount(mon->ctx, mon->auto_format_if_blank, mon->format_flags);
+    if (rc == STORAGE_OK && mon->logger) {
+        rc = zinf_logger_reopen(mon->logger, mon->ctx);
+    }
+    mon->last_status = rc;
+    return (rc == STORAGE_OK) ? ZINF_MEDIA_INSERTED : ZINF_MEDIA_INSERT_ERR;
 }

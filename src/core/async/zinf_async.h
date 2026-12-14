@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include "config.h"
 #include "api.h"
+#include "storage.h"
 
 /* =========================================================================
  * ZINF Fixed-Workspace Asynchronous Durable Logger
@@ -113,11 +114,13 @@ typedef struct {
 
 /* Internal I/O state machine states */
 typedef enum {
-    ZINF_FSM_IDLE        = 0,
-    ZINF_FSM_WRITE_MIRROR = 1,
-    ZINF_FSM_SYNC_DATA   = 2,
-    ZINF_FSM_WRITE_CKPT  = 3,
-    ZINF_FSM_SYNC_CKPT   = 4
+    ZINF_FSM_IDLE         = 0,
+    ZINF_FSM_RETIRE_CKPT  = 1,
+    ZINF_FSM_SYNC_RETIRE  = 2,
+    ZINF_FSM_WRITE_MIRROR = 3,
+    ZINF_FSM_SYNC_DATA    = 4,
+    ZINF_FSM_WRITE_CKPT   = 5,
+    ZINF_FSM_SYNC_CKPT    = 6
 } zinf_fsm_state_t;
 
 /* Caller-allocated logger instance (zero heap usage) */
@@ -149,6 +152,7 @@ typedef struct zinf_logger {
 
     /* Active commit FSM state (exclusively owned by io_lock / main loop) */
     zinf_fsm_state_t     fsm;
+    zinf_write_plan_t    active_plan;
     uint8_t              sector_buf[SECTOR_SIZE];
     zinf_batch_id_t      active_id;
     uint32_t             active_total_recs;
@@ -265,3 +269,44 @@ uint8_t zinf_flush(zinf_logger_t *log);
  * Returns: STORAGE_OK, STORAGE_WARN_DEGRADED, or first fatal storage error.
  */
 uint8_t zinf_close(zinf_logger_t *log);
+
+/*
+ * zinf_logger_reopen — re-attach a closed logger to a freshly opened/remounted
+ *   Format v5 context while preserving the workspace, callbacks, and lock ops.
+ *   Safe to call after zinf_close() + card swap + zinf_remount().
+ */
+uint8_t zinf_logger_reopen(zinf_logger_t *log, zinf_ctx_t *ctx);
+
+/* -----------------------------------------------------------------------
+   Card hot-swap / re-mount monitor helper (zero dynamic allocation)
+   ----------------------------------------------------------------------- */
+
+typedef enum {
+    ZINF_MEDIA_UNCHANGED  = 0, /* Card presence unchanged */
+    ZINF_MEDIA_REMOVED    = 1, /* Card was removed; logger closed & driver deinited */
+    ZINF_MEDIA_INSERTED   = 2, /* Card inserted, remounted, and logger reopened */
+    ZINF_MEDIA_INSERT_ERR = 3  /* Card inserted but remount/open failed (see last_status) */
+} zinf_media_event_t;
+
+typedef struct {
+    zinf_ctx_t    *ctx;
+    zinf_logger_t *logger;               /* Optional async logger (NULL for sync use) */
+    bool         (*card_present)(void *user_ctx);
+    void          *user_ctx;
+    bool           auto_format_if_blank; /* Format blank non-ZINF media on insert */
+    uint16_t       format_flags;         /* ZINF_FMT_LINEAR or ZINF_FMT_RING */
+    bool           was_present;
+    uint8_t        last_status;          /* Last STORAGE_* return code */
+} zinf_media_monitor_t;
+
+/* Initialize *mon. Does not perform storage I/O. */
+uint8_t zinf_media_monitor_init(zinf_media_monitor_t *mon, zinf_ctx_t *ctx,
+                                zinf_logger_t *logger,
+                                bool (*card_present)(void *user_ctx),
+                                void *user_ctx,
+                                bool auto_format_if_blank,
+                                uint16_t format_flags);
+
+/* Poll card presence and execute clean close/deinit on removal or
+ * init/open/reopen on re-insertion. Call from thread/main loop (NOT ISR). */
+zinf_media_event_t zinf_media_poll(zinf_media_monitor_t *mon);

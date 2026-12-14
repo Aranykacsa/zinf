@@ -843,6 +843,324 @@ static void test_multithreaded_producers_and_worker(void) {
     TEST_END("multithreaded_producers_and_worker");
 }
 
+/* =========================================================================
+   7. Ring / circular overwrite mode & retire-before-overwrite power-loss safety
+   ========================================================================= */
+
+static void verify_ring_committed_all_readable(zinf_ctx_t *ctx, uint64_t expected_min_records) {
+    zinf_reader_t r;
+    ASSERT_EQ(zinf_reader_init(&r, ctx), STORAGE_OK);
+    zinf_record_view_t view;
+    uint64_t count = 0u;
+    uint64_t prev_seq = 0u;
+    uint8_t rc;
+    while ((rc = zinf_reader_next(&r, &view)) == STORAGE_OK) {
+        if (count > 0u) {
+            ASSERT_EQ((view.seq > prev_seq) ? 1 : 0, 1);
+        }
+        prev_seq = view.seq;
+        count++;
+    }
+    ASSERT_EQ(rc, STORAGE_ERR_EOF);
+    ASSERT_EQ(r.skipped_sectors, 0u);
+    ASSERT_EQ((count >= expected_min_records) ? 1 : 0, 1);
+}
+
+static void test_ring_mode_wrap_and_power_loss_retire(void) {
+    TEST_BEGIN("ring_mode_wrap_and_power_loss_retire");
+
+    /* 4 metadata + 3 mirrors * 6 logical sectors = 22 total sectors */
+    zinf_ctx_t ctx;
+    setup_ram_ctx(&ctx, 22u, 3u, 4u);
+    ram_driver_set_cache_mode(1);
+    ASSERT_EQ(zinf_format_ring(&ctx), STORAGE_OK);
+    ASSERT_NE((ctx.ckpt_flags & ZINF_CKPT_FLAG_RING_MODE), 0u);
+    ASSERT_EQ(zinf_storage_ring_capacity(&ctx), 6u);
+
+    /* Fill 6 sectors, then overwrite 9 more sectors (total 15 writes -> 2 wraps!) */
+    for (uint32_t i = 0u; i < 15u; i++) {
+        sensor_t s = { .temp = 20.0f + (float)i, .humidity = 50.0f + (float)i };
+        uint8_t wire[8];
+        ASSERT_EQ(sensor_t_to_wire(wire, &s), 8u);
+        zinf_timestamp_t ts = { .time_base = ZINF_TIME_BOOT_MS, .value = (uint64_t)i * 100u };
+        ASSERT_EQ(zinf_write_record(&ctx, ZINF_TYPE_SENSOR_T_ID, wire, 8u, &ts), STORAGE_OK);
+    }
+
+    ASSERT_NE((ctx.ckpt_flags & ZINF_CKPT_FLAG_RING_WRAPPED), 0u);
+    ASSERT_EQ(ctx.ring_wraps, 2u);
+    uint64_t first = 0u;
+    ASSERT_EQ(zinf_storage_committed_sectors(&ctx, &first), 6u);
+
+    /* Re-open after simulated reboot and verify exact chronological seq 9..14 */
+    ram_driver_power_loss();
+    zinf_ctx_t reopened;
+    memset(&reopened, 0, sizeof(reopened));
+    reopened.driver = &ram_driver;
+    ASSERT_EQ(zinf_open(&reopened), STORAGE_OK);
+    ASSERT_NE((reopened.ckpt_flags & ZINF_CKPT_FLAG_RING_MODE), 0u);
+    ASSERT_NE((reopened.ckpt_flags & ZINF_CKPT_FLAG_RING_WRAPPED), 0u);
+    ASSERT_EQ(reopened.ring_wraps, 2u);
+
+    zinf_reader_t r;
+    ASSERT_EQ(zinf_reader_init(&r, &reopened), STORAGE_OK);
+    zinf_record_view_t rec;
+    for (uint32_t expected_seq = 9u; expected_seq < 15u; expected_seq++) {
+        ASSERT_EQ(zinf_reader_next(&r, &rec), STORAGE_OK);
+        ASSERT_EQ(rec.seq, (uint64_t)expected_seq);
+        ASSERT_EQ(rec.type_id, ZINF_TYPE_SENSOR_T_ID);
+        ASSERT_EQ(rec.time_base, ZINF_TIME_BOOT_MS);
+        ASSERT_EQ(rec.timestamp, (uint64_t)expected_seq * 100u);
+        sensor_t decoded;
+        ASSERT_EQ(sensor_t_from_wire(rec.wire, rec.wire_len, &decoded) ? 1 : 0, 1);
+        ASSERT_EQ((decoded.temp == 20.0f + (float)expected_seq) ? 1 : 0, 1);
+        ASSERT_EQ((decoded.humidity == 50.0f + (float)expected_seq) ? 1 : 0, 1);
+    }
+    ASSERT_EQ(zinf_reader_next(&r, &rec), STORAGE_ERR_EOF);
+    ASSERT_EQ(r.skipped_sectors, 0u);
+
+    /* Scrub wrapped ring volume after corrupting mirror 1 of one wrapped sector */
+    uint8_t junk[SECTOR_SIZE];
+    memset(junk, 0xEE, sizeof(junk));
+    ASSERT_EQ(write_sector(&reopened, reopened.tail_sector + reopened.mirror_offset, junk), DRIVER_OK);
+    ASSERT_EQ(zinf_storage_sync(&reopened), STORAGE_OK);
+    zinf_scrub_report_t srep;
+    ASSERT_EQ(zinf_scrub_volume(&reopened, &srep), STORAGE_OK);
+    ASSERT_EQ(srep.checked, 6u);
+    ASSERT_EQ(srep.healthy, 5u);
+    ASSERT_EQ(srep.repaired, 1u);
+    ASSERT_EQ(srep.unrecoverable, 0u);
+
+    /* Power-loss matrix during ring overwrite (async FSM step-by-step interruption):
+     * Crash after retire-ckpt, after retire-sync, after partial mirror overwrite,
+     * after sync-data, and with 128-byte torn commit checkpoint! */
+    for (int stage = 0; stage < 5; stage++) {
+        zinf_ctx_t pctx;
+        setup_ram_ctx(&pctx, 22u, 3u, 4u);
+        ram_driver_reset_faults();
+        ram_driver_set_cache_mode(1);
+        ASSERT_EQ(zinf_format_ring(&pctx), STORAGE_OK);
+        ASSERT_EQ(zinf_open(&pctx), STORAGE_OK);
+
+        static uint8_t ws[1024];
+        zinf_logger_t lg;
+        zinf_logger_cfg_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.ctx = &pctx;
+        cfg.workspace = ws;
+        cfg.workspace_size = sizeof(ws);
+        ASSERT_EQ(zinf_logger_init(&lg, &cfg), STORAGE_OK);
+
+        /* Fill ring completely (6 single-record batches -> 6 sectors) */
+        for (uint32_t i = 0u; i < 6u; i++) {
+            uint8_t wire[8] = { (uint8_t)i, 1, 2, 3, 4, 5, 6, 7 };
+            ASSERT_EQ(zinf_submit(&lg, 1u, wire, 8u, NULL, NULL), STORAGE_OK);
+            ASSERT_EQ(zinf_flush(&lg), STORAGE_OK);
+        }
+
+        /* Now queue batch 7 which forces retire-before-overwrite of sector 4 */
+        uint8_t w7[8] = { 0x77, 0x77, 0x77, 0x77, 0, 0, 0, 0 };
+        ASSERT_EQ(zinf_submit(&lg, 1u, w7, 8u, NULL, NULL), STORAGE_OK);
+        ASSERT_EQ(zinf_request_flush(&lg, NULL), STORAGE_OK);
+
+        if (stage == 0) {
+            /* Step 1: retire ckpt written (not synced yet) -> power cut */
+            ASSERT_EQ(zinf_process(&lg), STORAGE_OK);
+            ASSERT_EQ(lg.fsm, ZINF_FSM_SYNC_RETIRE);
+            ram_driver_power_loss();
+        } else if (stage == 1) {
+            /* Step 1+2: retire synced, mirror 0 overwritten -> power cut! */
+            ASSERT_EQ(zinf_process(&lg), STORAGE_OK); /* retire ckpt */
+            ASSERT_EQ(zinf_process(&lg), STORAGE_OK); /* sync retire */
+            ASSERT_EQ(zinf_process(&lg), STORAGE_OK); /* overwrite mirror 0 */
+            ram_driver_power_loss();
+        } else if (stage == 2) {
+            /* All 3 mirrors overwritten, Barrier 1 not synced -> power cut */
+            while (lg.fsm != ZINF_FSM_SYNC_DATA) ASSERT_EQ(zinf_process(&lg), STORAGE_OK);
+            ram_driver_power_loss();
+        } else if (stage == 3) {
+            /* Barrier 1 synced, commit ckpt torn (128 bytes persisted) -> power cut */
+            while (lg.fsm != ZINF_FSM_WRITE_CKPT) ASSERT_EQ(zinf_process(&lg), STORAGE_OK);
+            ram_driver_fail_on_write(ram_driver_write_count() + 1u, 128u);
+            ASSERT_EQ(zinf_process(&lg), STORAGE_OK);
+            ram_driver_reset_faults();
+            ram_driver_power_loss();
+        } else {
+            /* Full commit completes cleanly */
+            ASSERT_EQ(zinf_flush(&lg), STORAGE_OK);
+            ram_driver_power_loss();
+        }
+
+        zinf_ctx_t recov;
+        memset(&recov, 0, sizeof(recov));
+        recov.driver = &ram_driver;
+        ASSERT_EQ(zinf_open(&recov), STORAGE_OK);
+
+        /* EVERY committed sector in the recovered checkpoint MUST be 100% readable (0 gaps)! */
+        verify_ring_committed_all_readable(&recov, 5u);
+
+        /* Appending after crash recovery must continue cleanly without errors */
+        uint8_t post_w[8] = { 0x99, 0x88, 0x77, 0x66, 0, 0, 0, 0 };
+        ASSERT_EQ(zinf_write_record(&recov, 1u, post_w, 8u, NULL), STORAGE_OK);
+        verify_ring_committed_all_readable(&recov, 6u);
+        ram_driver.deinit(&ram_driver);
+    }
+
+    TEST_END("ring_mode_wrap_and_power_loss_retire");
+}
+
+/* =========================================================================
+   8. Embedded readback cursor (seek_seq, skipped-sector gaps, mixed types)
+   ========================================================================= */
+
+static void test_embedded_readback_and_seek_seq(void) {
+    TEST_BEGIN("embedded_readback_and_seek_seq");
+
+    zinf_ctx_t ctx;
+    setup_ram_ctx(&ctx, 128u, 3u, 4u);
+    ASSERT_EQ(zinf_format(&ctx), STORAGE_OK);
+    ASSERT_EQ(zinf_open(&ctx), STORAGE_OK);
+
+    /* Write 30 mixed records across multiple 0x82 sectors via async logger */
+    static uint8_t ws[1024];
+    zinf_logger_t lg;
+    zinf_logger_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ctx = &ctx;
+    cfg.workspace = ws;
+    cfg.workspace_size = sizeof(ws);
+    ASSERT_EQ(zinf_logger_init(&lg, &cfg), STORAGE_OK);
+
+    for (uint32_t i = 0u; i < 30u; i++) {
+        sensor_t s = { .temp = 10.0f + (float)i, .humidity = 40.0f + (float)i * 0.5f };
+        uint8_t wire[8];
+        sensor_t_to_wire(wire, &s);
+        zinf_timestamp_t ts = { .time_base = ZINF_TIME_UTC_US, .value = 1700000000000000ULL + (uint64_t)i * 500u };
+        ASSERT_EQ(zinf_submit(&lg, (uint8_t)((i % 2u) + 1u), wire, 8u, &ts, NULL), STORAGE_OK);
+        if ((i % 10u) == 9u) {
+            ASSERT_EQ(zinf_flush(&lg), STORAGE_OK);
+        }
+    }
+    ASSERT_EQ(zinf_close(&lg), STORAGE_OK);
+
+    /* Resume from seq 17 (simulating BLE/LoRa telemetry offload after reconnect) */
+    zinf_reader_t r;
+    ASSERT_EQ(zinf_reader_init(&r, &ctx), STORAGE_OK);
+    ASSERT_EQ(zinf_reader_seek_seq(&r, 17u), STORAGE_OK);
+    zinf_record_view_t v;
+    uint32_t seen = 0u;
+    while (zinf_reader_next(&r, &v) == STORAGE_OK) {
+        ASSERT_EQ(v.seq, 17u + seen);
+        ASSERT_EQ(v.type_id, (uint8_t)(((17u + seen) % 2u) + 1u));
+        ASSERT_EQ(v.time_base, ZINF_TIME_UTC_US);
+        sensor_t s;
+        ASSERT_EQ(sensor_t_from_wire(v.wire, v.wire_len, &s) ? 1 : 0, 1);
+        ASSERT_EQ((s.temp == 10.0f + (float)(17u + seen)) ? 1 : 0, 1);
+        seen++;
+    }
+    ASSERT_EQ(seen, 13u);
+
+    /* Seeking beyond end returns STORAGE_ERR_EOF */
+    ASSERT_EQ(zinf_reader_seek_seq(&r, 30u), STORAGE_ERR_EOF);
+
+    /* Corrupt all 3 mirrors of logical sector 5 -> reader skips sector & reports skipped_sectors == 1 */
+    uint8_t bad[SECTOR_SIZE];
+    memset(bad, 0xFF, sizeof(bad));
+    for (uint8_t m = 0u; m < ctx.mirror_count; m++) {
+        ASSERT_EQ(write_sector(&ctx, 5u + (uint64_t)m * ctx.mirror_offset, bad), DRIVER_OK);
+    }
+    ASSERT_EQ(zinf_reader_init(&r, &ctx), STORAGE_OK);
+    uint32_t surviving = 0u;
+    while (zinf_reader_next(&r, &v) == STORAGE_OK) {
+        surviving++;
+    }
+    ASSERT_EQ(r.skipped_sectors, 1u);
+    ASSERT_EQ(surviving, 20u); /* 3 batches of 10 records, middle sector corrupted -> 20 survive */
+
+    ram_driver.deinit(&ram_driver);
+    TEST_END("embedded_readback_and_seek_seq");
+}
+
+/* =========================================================================
+   9. Card hot-swap / remount lifecycle & zinf_media_monitor
+   ========================================================================= */
+
+typedef struct {
+    bool present;
+} mock_cd_t;
+
+static bool mock_card_present(void *u) {
+    return ((mock_cd_t *)u)->present;
+}
+
+static void test_card_hotswap_and_remount(void) {
+    TEST_BEGIN("card_hotswap_and_remount");
+
+    zinf_ctx_t ctx;
+    setup_ram_ctx(&ctx, 64u, 3u, 4u);
+    ASSERT_EQ(zinf_format(&ctx), STORAGE_OK);
+    ASSERT_EQ(zinf_open(&ctx), STORAGE_OK);
+
+    static uint8_t ws[512];
+    zinf_logger_t lg;
+    zinf_logger_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ctx = &ctx;
+    cfg.workspace = ws;
+    cfg.workspace_size = sizeof(ws);
+    ASSERT_EQ(zinf_logger_init(&lg, &cfg), STORAGE_OK);
+
+    mock_cd_t cd = { .present = true };
+    zinf_media_monitor_t mon;
+    ASSERT_EQ(zinf_media_monitor_init(&mon, &ctx, &lg, mock_card_present, &cd, false, ZINF_FMT_LINEAR), STORAGE_OK);
+
+    /* Write record on Card 1 */
+    uint8_t w1[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    ASSERT_EQ(zinf_submit(&lg, 1u, w1, 8u, NULL, NULL), STORAGE_OK);
+    ASSERT_EQ(zinf_flush(&lg), STORAGE_OK);
+    ASSERT_EQ(zinf_media_poll(&mon), ZINF_MEDIA_UNCHANGED);
+
+    /* Remove Card 1 -> monitor closes logger & deinits driver */
+    cd.present = false;
+    ASSERT_EQ(zinf_media_poll(&mon), ZINF_MEDIA_REMOVED);
+    ASSERT_EQ(ctx.is_open, 0u);
+    ASSERT_EQ(zinf_submit(&lg, 1u, w1, 8u, NULL, NULL), STORAGE_ERR_CLOSED);
+
+    /* Insert a blank non-ZINF Card 2 with auto_format_if_blank = false -> INSERT_ERR, untouched */
+    ram_driver_drop_buffer();
+    cd.present = true;
+    ASSERT_EQ(zinf_media_poll(&mon), ZINF_MEDIA_INSERT_ERR);
+    ASSERT_EQ(mon.last_status, STORAGE_ERR_INVALID_FORMAT);
+
+    /* Remove and re-insert blank Card 2 with auto_format_if_blank = true (Ring mode!) */
+    cd.present = false;
+    ASSERT_EQ(zinf_media_poll(&mon), ZINF_MEDIA_REMOVED);
+    mon.auto_format_if_blank = true;
+    mon.format_flags         = ZINF_FMT_RING;
+    ram_driver_drop_buffer();
+    cd.present = true;
+    ASSERT_EQ(zinf_media_poll(&mon), ZINF_MEDIA_INSERTED);
+    ASSERT_EQ(mon.last_status, STORAGE_OK);
+    ASSERT_EQ(ctx.is_open, 1u);
+    ASSERT_NE((ctx.ckpt_flags & ZINF_CKPT_FLAG_RING_MODE), 0u);
+
+    /* Logger is reopened automatically on same static workspace! */
+    uint8_t w2[8] = { 9, 8, 7, 6, 5, 4, 3, 2 };
+    ASSERT_EQ(zinf_submit(&lg, 1u, w2, 8u, NULL, NULL), STORAGE_OK);
+    ASSERT_EQ(zinf_flush(&lg), STORAGE_OK);
+
+    zinf_reader_t r;
+    ASSERT_EQ(zinf_reader_init(&r, &ctx), STORAGE_OK);
+    zinf_record_view_t v;
+    ASSERT_EQ(zinf_reader_next(&r, &v), STORAGE_OK);
+    ASSERT_EQ(v.seq, 0u);
+    ASSERT_EQ(memcmp(v.wire, w2, 8u), 0);
+    ASSERT_EQ(zinf_reader_next(&r, &v), STORAGE_ERR_EOF);
+
+    ASSERT_EQ(zinf_close(&lg), STORAGE_OK);
+    ASSERT_EQ(zinf_close_ctx(&ctx), STORAGE_OK);
+    TEST_END("card_hotswap_and_remount");
+}
+
 void run_durable_async_tests(void) {
     printf("\n--- Durable v5, Async Logger & Driver tests ---\n");
     test_v5_non_destructive_open_and_format();
@@ -851,4 +1169,7 @@ void run_durable_async_tests(void) {
     test_async_queue_flush_isolation_and_full();
     test_sd_driver_csd_and_shared_spi_bus();
     test_multithreaded_producers_and_worker();
+    test_ring_mode_wrap_and_power_loss_retire();
+    test_embedded_readback_and_seek_seq();
+    test_card_hotswap_and_remount();
 }

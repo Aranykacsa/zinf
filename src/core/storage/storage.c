@@ -106,7 +106,33 @@ typedef struct {
     uint8_t  mirror_count;
     uint8_t  metadata_sectors;
     uint16_t msg_write_pos;
+    uint32_t ring_wraps;
+    uint64_t tail_sector;
 } zinf_ckpt_t;
+
+static uint64_t calc_ring_capacity(const zinf_ctx_t *ctx, uint8_t meta_sects,
+                                   uint8_t mirror_count, uint64_t mirror_offset) {
+    if (meta_sects < 2u || mirror_count == 0u || mirror_count > MAX_MIRRORS)
+        return 0u;
+    uint64_t total = (ctx && ctx->driver) ? ctx->driver->total_sectors : 0u;
+    if (mirror_count > 1u) {
+        if (mirror_offset == 0u) return 0u;
+        uint64_t cap = mirror_offset;
+        if (total > 0u) {
+            uint64_t last_mirror = (uint64_t)(mirror_count - 1u);
+            if (mirror_offset > UINT64_MAX / last_mirror) return 0u;
+            uint64_t span = last_mirror * mirror_offset;
+            if ((uint64_t)meta_sects >= total || span >= total - (uint64_t)meta_sects)
+                return 0u;
+            uint64_t max_by_dev = total - (uint64_t)meta_sects - span;
+            if (cap > max_by_dev) cap = max_by_dev;
+        }
+        return cap;
+    }
+    if (total > (uint64_t)meta_sects) return total - (uint64_t)meta_sects;
+    if (mirror_offset > 0u) return mirror_offset;
+    return 0u;
+}
 
 static bool cursor_in_range(const zinf_ctx_t *ctx, uint64_t last_sector,
                             uint8_t meta_sects, uint8_t mirror_count,
@@ -161,12 +187,26 @@ static bool v5_parse_checkpoint(const zinf_ctx_t *ctx, const uint8_t *buf, zinf_
     ck.mirror_count     = buf[ZINF_CKPT_OFF_MIRROR_CNT];
     ck.metadata_sectors = buf[ZINF_CKPT_OFF_META_SECTS];
     ck.msg_write_pos    = rd_u16_le(buf + ZINF_CKPT_OFF_MSG_POS);
+    ck.ring_wraps       = rd_u32_le(buf + ZINF_CKPT_OFF_RING_WRAPS);
+    ck.tail_sector      = rd_u64_le(buf + ZINF_CKPT_OFF_TAIL_SECT);
 
     if (ck.generation == 0u) return false;
     if (ck.sector_size != SECTOR_SIZE) return false;
     if (!cursor_in_range(ctx, ck.last_sector, ck.metadata_sectors,
                          ck.mirror_count, ck.mirror_offset)) {
         return false;
+    }
+
+    if ((ck.flags & ZINF_CKPT_FLAG_RING_WRAPPED) != 0u) {
+        if ((ck.flags & ZINF_CKPT_FLAG_RING_MODE) == 0u) return false;
+        uint64_t rcap = calc_ring_capacity(ctx, ck.metadata_sectors,
+                                           ck.mirror_count, ck.mirror_offset);
+        if (rcap == 0u) return false;
+        uint64_t meta = (uint64_t)ck.metadata_sectors;
+        if (ck.last_sector < meta || ck.last_sector - meta >= rcap) return false;
+        if (ck.tail_sector < meta || ck.tail_sector - meta >= rcap) return false;
+    } else {
+        if (ck.tail_sector != 0u) return false;
     }
 
     /* Validate message-log write position against the layout capacity */
@@ -196,6 +236,8 @@ static void v5_build_checkpoint(uint8_t *buf, const zinf_ckpt_t *ck, const uint8
     buf[ZINF_CKPT_OFF_MIRROR_CNT] = ck->mirror_count;
     buf[ZINF_CKPT_OFF_META_SECTS] = ck->metadata_sectors;
     wr_u16_le(buf + ZINF_CKPT_OFF_MSG_POS,    ck->msg_write_pos);
+    wr_u32_le(buf + ZINF_CKPT_OFF_RING_WRAPS, ck->ring_wraps);
+    wr_u64_le(buf + ZINF_CKPT_OFF_TAIL_SECT,  ck->tail_sector);
 
     if (ck->metadata_sectors == 2u && inline_msg != NULL) {
         memcpy(buf + ZINF_CKPT_OFF_MSG_INLINE, inline_msg, ZINF_CKPT_INLINE_MSG_CAP);
@@ -316,6 +358,9 @@ uint8_t log_open_volume(zinf_ctx_t *ctx, bool allow_legacy_v4) {
         ctx->mirror_offset    = best.mirror_offset;
         ctx->raid_offset      = best.mirror_offset;
         ctx->msg_write_pos    = best.msg_write_pos;
+        ctx->ckpt_flags       = best.flags;
+        ctx->ring_wraps       = best.ring_wraps;
+        ctx->tail_sector      = best.tail_sector;
         return STORAGE_OK;
     }
 
@@ -346,14 +391,18 @@ uint8_t log_open_volume(zinf_ctx_t *ctx, bool allow_legacy_v4) {
         ctx->boot_session     = 0u;
         ctx->metadata_sectors = 2u;
         ctx->msg_write_pos    = v4_msg;
+        ctx->ckpt_flags       = 0u;
+        ctx->ring_wraps       = 0u;
+        ctx->tail_sector      = 0u;
         return STORAGE_OK;
     }
 
     return STORAGE_ERR_UNSUPPORTED_VERSION;
 }
 
-uint8_t log_format_v5(zinf_ctx_t *ctx) {
+uint8_t log_format_v5_ex(zinf_ctx_t *ctx, uint16_t format_flags) {
     if (!ctx || !ctx->driver) return STORAGE_ERR_PARAM;
+    if ((format_flags & (uint16_t)(~ZINF_CKPT_FLAG_RING_MODE)) != 0u) return STORAGE_ERR_PARAM;
 
     if (ctx->sector_size == 0u) ctx->sector_size = SECTOR_SIZE;
     if (ctx->sector_size != SECTOR_SIZE) return STORAGE_ERR_PARAM;
@@ -382,6 +431,11 @@ uint8_t log_format_v5(zinf_ctx_t *ctx) {
         if (offset == 0u) return STORAGE_ERR_FULL;
     }
 
+    if ((format_flags & ZINF_CKPT_FLAG_RING_MODE) != 0u) {
+        uint64_t rcap = calc_ring_capacity(ctx, meta_sects, mc, offset);
+        if (rcap < 2u) return STORAGE_ERR_FULL;
+    }
+
     ctx->metadata_sectors = meta_sects;
     ctx->mirror_count     = mc;
     ctx->mirror_offset    = offset;
@@ -401,7 +455,8 @@ uint8_t log_format_v5(zinf_ctx_t *ctx) {
     /* 2. Write initial Checkpoint A (slot 0, generation = 1) */
     zinf_ckpt_t ck;
     memset(&ck, 0, sizeof(ck));
-    ck.flags            = (meta_sects == 2u) ? ZINF_CKPT_FLAG_MSG_INLINE : 0u;
+    ck.flags            = (uint16_t)(((meta_sects == 2u) ? ZINF_CKPT_FLAG_MSG_INLINE : 0u)
+                                     | (format_flags & ZINF_CKPT_FLAG_RING_MODE));
     ck.generation       = 1u;
     ck.last_sector      = (uint64_t)(meta_sects - 1u);
     ck.boot_session     = 0u;
@@ -411,6 +466,8 @@ uint8_t log_format_v5(zinf_ctx_t *ctx) {
     ck.mirror_count     = mc;
     ck.metadata_sectors = meta_sects;
     ck.msg_write_pos    = 0u;
+    ck.ring_wraps       = 0u;
+    ck.tail_sector      = 0u;
 
     v5_build_checkpoint(buf, &ck, NULL);
     if (ctx_write_sector(ctx, ctx->log_sector, buf) != DRIVER_OK)
@@ -427,8 +484,15 @@ uint8_t log_format_v5(zinf_ctx_t *ctx) {
     ctx->next_seq         = 0u;
     ctx->boot_session     = 0u;
     ctx->msg_write_pos    = 0u;
+    ctx->ckpt_flags       = ck.flags;
+    ctx->ring_wraps       = 0u;
+    ctx->tail_sector      = 0u;
     ctx->bad_sector_count = 0u;
     return STORAGE_OK;
+}
+
+uint8_t log_format_v5(zinf_ctx_t *ctx) {
+    return log_format_v5_ex(ctx, ZINF_FMT_LINEAR);
 }
 
 uint8_t log_init_log_sector(zinf_ctx_t *ctx) {
@@ -441,6 +505,8 @@ uint8_t log_init_log_sector(zinf_ctx_t *ctx) {
 
 static uint8_t v5_commit_internal(zinf_ctx_t *ctx, uint64_t new_last_sector,
                                   uint64_t new_next_seq, uint16_t new_msg_pos,
+                                  uint16_t new_flags, uint32_t new_wraps,
+                                  uint64_t new_tail_sector,
                                   const uint8_t *inline_msg_override) {
     if (!ctx || !ctx->driver) return STORAGE_ERR_PARAM;
 
@@ -459,8 +525,11 @@ static uint8_t v5_commit_internal(zinf_ctx_t *ctx, uint64_t new_last_sector,
         inline_ptr = inline_copy;
     }
 
+    uint16_t flags = (uint16_t)((new_flags & (uint16_t)(~ZINF_CKPT_FLAG_MSG_INLINE))
+                                | ((ctx->metadata_sectors == 2u) ? ZINF_CKPT_FLAG_MSG_INLINE : 0u));
+
     zinf_ckpt_t ck;
-    ck.flags            = (ctx->metadata_sectors == 2u) ? ZINF_CKPT_FLAG_MSG_INLINE : 0u;
+    ck.flags            = flags;
     ck.generation       = ctx->generation + 1u;
     ck.last_sector      = new_last_sector;
     ck.boot_session     = ctx->boot_session;
@@ -470,6 +539,8 @@ static uint8_t v5_commit_internal(zinf_ctx_t *ctx, uint64_t new_last_sector,
     ck.mirror_count     = ctx->mirror_count;
     ck.metadata_sectors = ctx->metadata_sectors;
     ck.msg_write_pos    = new_msg_pos;
+    ck.ring_wraps       = new_wraps;
+    ck.tail_sector      = new_tail_sector;
 
     uint8_t next_slot = (uint8_t)(ctx->active_ckpt_slot ^ 1u);
     uint8_t buf[SECTOR_SIZE];
@@ -488,12 +559,16 @@ static uint8_t v5_commit_internal(zinf_ctx_t *ctx, uint64_t new_last_sector,
     ctx->last_sector      = new_last_sector;
     ctx->next_seq         = new_next_seq;
     ctx->msg_write_pos    = new_msg_pos;
+    ctx->ckpt_flags       = flags;
+    ctx->ring_wraps       = new_wraps;
+    ctx->tail_sector      = new_tail_sector;
     return STORAGE_OK;
 }
 
-uint8_t zinf_storage_write_next_checkpoint(zinf_ctx_t *ctx, uint64_t new_last_sector,
-                                           uint64_t new_next_seq, uint8_t *out_next_slot,
-                                           uint64_t *out_next_gen) {
+uint8_t zinf_storage_write_checkpoint_ex(zinf_ctx_t *ctx, uint64_t new_last_sector,
+                                         uint64_t new_next_seq, uint16_t new_flags,
+                                         uint32_t new_wraps, uint64_t new_tail_sector,
+                                         uint8_t *out_next_slot, uint64_t *out_next_gen) {
     if (!ctx || !ctx->driver || !out_next_slot || !out_next_gen) return STORAGE_ERR_PARAM;
     if (ctx->format_version != META_FORMAT_VER) return STORAGE_ERR_UNSUPPORTED_VERSION;
 
@@ -511,8 +586,11 @@ uint8_t zinf_storage_write_next_checkpoint(zinf_ctx_t *ctx, uint64_t new_last_se
         inline_ptr = inline_copy;
     }
 
+    uint16_t flags = (uint16_t)((new_flags & (uint16_t)(~ZINF_CKPT_FLAG_MSG_INLINE))
+                                | ((ctx->metadata_sectors == 2u) ? ZINF_CKPT_FLAG_MSG_INLINE : 0u));
+
     zinf_ckpt_t ck;
-    ck.flags            = (ctx->metadata_sectors == 2u) ? ZINF_CKPT_FLAG_MSG_INLINE : 0u;
+    ck.flags            = flags;
     ck.generation       = ctx->generation + 1u;
     ck.last_sector      = new_last_sector;
     ck.boot_session     = ctx->boot_session;
@@ -522,6 +600,8 @@ uint8_t zinf_storage_write_next_checkpoint(zinf_ctx_t *ctx, uint64_t new_last_se
     ck.mirror_count     = ctx->mirror_count;
     ck.metadata_sectors = ctx->metadata_sectors;
     ck.msg_write_pos    = ctx->msg_write_pos;
+    ck.ring_wraps       = new_wraps;
+    ck.tail_sector      = new_tail_sector;
 
     uint8_t next_slot = (uint8_t)(ctx->active_ckpt_slot ^ 1u);
     uint8_t buf[SECTOR_SIZE];
@@ -535,37 +615,76 @@ uint8_t zinf_storage_write_next_checkpoint(zinf_ctx_t *ctx, uint64_t new_last_se
     return STORAGE_OK;
 }
 
-void zinf_storage_finalize_checkpoint(zinf_ctx_t *ctx, uint8_t next_slot,
-                                      uint64_t next_gen, uint64_t new_last_sector,
-                                      uint64_t new_next_seq) {
+uint8_t zinf_storage_write_next_checkpoint(zinf_ctx_t *ctx, uint64_t new_last_sector,
+                                           uint64_t new_next_seq, uint8_t *out_next_slot,
+                                           uint64_t *out_next_gen) {
+    if (!ctx) return STORAGE_ERR_PARAM;
+    return zinf_storage_write_checkpoint_ex(ctx, new_last_sector, new_next_seq,
+                                            ctx->ckpt_flags, ctx->ring_wraps,
+                                            ctx->tail_sector, out_next_slot, out_next_gen);
+}
+
+void zinf_storage_finalize_checkpoint_ex(zinf_ctx_t *ctx, uint8_t next_slot,
+                                         uint64_t next_gen, uint64_t new_last_sector,
+                                         uint64_t new_next_seq, uint16_t new_flags,
+                                         uint32_t new_wraps, uint64_t new_tail_sector) {
     if (!ctx) return;
     ctx->active_ckpt_slot = next_slot;
     ctx->generation       = next_gen;
     ctx->last_sector      = new_last_sector;
     ctx->next_seq         = new_next_seq;
+    ctx->ckpt_flags       = (uint16_t)((new_flags & (uint16_t)(~ZINF_CKPT_FLAG_MSG_INLINE))
+                                       | ((ctx->metadata_sectors == 2u) ? ZINF_CKPT_FLAG_MSG_INLINE : 0u));
+    ctx->ring_wraps       = new_wraps;
+    ctx->tail_sector      = new_tail_sector;
 }
 
-uint8_t zinf_storage_commit_checkpoint(zinf_ctx_t *ctx, uint64_t new_last_sector, uint64_t new_next_seq) {
+void zinf_storage_finalize_checkpoint(zinf_ctx_t *ctx, uint8_t next_slot,
+                                      uint64_t next_gen, uint64_t new_last_sector,
+                                      uint64_t new_next_seq) {
+    if (!ctx) return;
+    zinf_storage_finalize_checkpoint_ex(ctx, next_slot, next_gen, new_last_sector,
+                                        new_next_seq, ctx->ckpt_flags,
+                                        ctx->ring_wraps, ctx->tail_sector);
+}
+
+uint8_t zinf_storage_commit_checkpoint_ex(zinf_ctx_t *ctx, uint64_t new_last_sector,
+                                          uint64_t new_next_seq, uint16_t new_flags,
+                                          uint32_t new_wraps, uint64_t new_tail_sector) {
     if (!ctx) return STORAGE_ERR_PARAM;
     if (ctx->format_version == META_FORMAT_VER) {
-        return v5_commit_internal(ctx, new_last_sector, new_next_seq, ctx->msg_write_pos, NULL);
+        return v5_commit_internal(ctx, new_last_sector, new_next_seq, ctx->msg_write_pos,
+                                  new_flags, new_wraps, new_tail_sector, NULL);
     }
     return log_set_last_sector(ctx, &new_last_sector);
 }
 
-/* Refresh on-disk metadata into ctx (reads both v5 checkpoints, falling back to legacy v4). */
+uint8_t zinf_storage_commit_checkpoint(zinf_ctx_t *ctx, uint64_t new_last_sector, uint64_t new_next_seq) {
+    if (!ctx) return STORAGE_ERR_PARAM;
+    return zinf_storage_commit_checkpoint_ex(ctx, new_last_sector, new_next_seq,
+                                             ctx->ckpt_flags, ctx->ring_wraps,
+                                             ctx->tail_sector);
+}
+
+/* Refresh on-disk metadata into ctx (reads both v5 checkpoints with single stack buffer). */
 static uint8_t refresh_metadata_state(zinf_ctx_t *ctx, uint64_t *last_out) {
-    uint8_t buf_a[SECTOR_SIZE];
-    uint8_t buf_b[SECTOR_SIZE];
-    int rc_a = ctx_read_sector(ctx, ctx->log_sector, buf_a);
-    int rc_b = ctx_read_sector(ctx, ctx->log_sector + 1u, buf_b);
+    uint8_t buf[SECTOR_SIZE];
+    zinf_ckpt_t ck_a, ck_b;
+
+    int  rc_a    = ctx_read_sector(ctx, ctx->log_sector, buf);
+    bool valid_a = (rc_a == DRIVER_OK) && v5_parse_checkpoint(ctx, buf, &ck_a);
+    uint64_t v4_last = 0u;
+    uint16_t v4_msg  = 0u;
+    if (rc_a == DRIVER_OK && !valid_a) {
+        v4_read_best_slot(buf, &v4_last, NULL, NULL);
+        v4_msg = rd_u16_le(buf + META_WRITE_POS_OFF);
+    }
+
+    int  rc_b    = ctx_read_sector(ctx, ctx->log_sector + 1u, buf);
+    bool valid_b = (rc_b == DRIVER_OK) && v5_parse_checkpoint(ctx, buf, &ck_b);
 
     if (rc_a != DRIVER_OK && rc_b != DRIVER_OK)
         return STORAGE_ERR_DRIVER;
-
-    zinf_ckpt_t ck_a, ck_b;
-    bool valid_a = (rc_a == DRIVER_OK) && v5_parse_checkpoint(ctx, buf_a, &ck_a);
-    bool valid_b = (rc_b == DRIVER_OK) && v5_parse_checkpoint(ctx, buf_b, &ck_b);
 
     if (valid_a || valid_b) {
         uint8_t best_slot = 0u;
@@ -592,6 +711,9 @@ static uint8_t refresh_metadata_state(zinf_ctx_t *ctx, uint64_t *last_out) {
         ctx->last_sector      = best.last_sector;
         ctx->next_seq         = best.next_seq;
         ctx->msg_write_pos    = best.msg_write_pos;
+        ctx->ckpt_flags       = best.flags;
+        ctx->ring_wraps       = best.ring_wraps;
+        ctx->tail_sector      = best.tail_sector;
         if (ctx->boot_session == 0u) ctx->boot_session = best.boot_session;
         if (last_out) *last_out = best.last_sector;
         return STORAGE_OK;
@@ -599,12 +721,13 @@ static uint8_t refresh_metadata_state(zinf_ctx_t *ctx, uint64_t *last_out) {
 
     /* Fallback for legacy v4 images (including raw v4 metadata in legacy tests) */
     if (rc_a == DRIVER_OK) {
-        uint64_t best_val = 0u;
-        v4_read_best_slot(buf_a, &best_val, NULL, NULL);
         ctx->format_version = META_FORMAT_VER_V4;
-        ctx->last_sector    = best_val;
-        ctx->msg_write_pos  = rd_u16_le(buf_a + META_WRITE_POS_OFF);
-        if (last_out) *last_out = best_val;
+        ctx->last_sector    = v4_last;
+        ctx->msg_write_pos  = v4_msg;
+        ctx->ckpt_flags     = 0u;
+        ctx->ring_wraps     = 0u;
+        ctx->tail_sector    = 0u;
+        if (last_out) *last_out = v4_last;
         return STORAGE_OK;
     }
 
@@ -625,7 +748,8 @@ uint8_t log_set_last_sector(zinf_ctx_t *ctx, const uint64_t *last_sector) {
     if (rc != STORAGE_OK) return rc;
 
     if (ctx->format_version == META_FORMAT_VER) {
-        return v5_commit_internal(ctx, *last_sector, ctx->next_seq, ctx->msg_write_pos, NULL);
+        return v5_commit_internal(ctx, *last_sector, ctx->next_seq, ctx->msg_write_pos,
+                                  ctx->ckpt_flags, ctx->ring_wraps, ctx->tail_sector, NULL);
     }
 
     /* Legacy v4 round-robin update */
@@ -679,7 +803,8 @@ uint8_t log_save_msg(zinf_ctx_t *ctx, uint8_t msg) {
             memcpy(inline_msg, active_buf + ZINF_CKPT_OFF_MSG_INLINE, sizeof(inline_msg));
             inline_msg[pos] = msg;
 
-            return v5_commit_internal(ctx, cur_last, ctx->next_seq, (uint16_t)(pos + 1u), inline_msg);
+            return v5_commit_internal(ctx, cur_last, ctx->next_seq, (uint16_t)(pos + 1u),
+                                      ctx->ckpt_flags, ctx->ring_wraps, ctx->tail_sector, inline_msg);
         } else {
             /* Dedicated message-log sectors at log_sector + 2 .. log_sector + metadata_sectors - 1 */
             uint64_t target_sector = ctx->log_sector + 2u + (uint64_t)(pos / ctx->sector_size);
@@ -695,7 +820,8 @@ uint8_t log_save_msg(zinf_ctx_t *ctx, uint8_t msg) {
             rc = zinf_storage_sync(ctx);
             if (rc != STORAGE_OK) return rc;
 
-            return v5_commit_internal(ctx, cur_last, ctx->next_seq, (uint16_t)(pos + 1u), NULL);
+            return v5_commit_internal(ctx, cur_last, ctx->next_seq, (uint16_t)(pos + 1u),
+                                      ctx->ckpt_flags, ctx->ring_wraps, ctx->tail_sector, NULL);
         }
     }
 
@@ -732,6 +858,133 @@ uint8_t log_save_msg(zinf_ctx_t *ctx, uint8_t msg) {
         return STORAGE_ERR_DRIVER;
 
     return zinf_storage_sync(ctx);
+}
+
+/* -----------------------------------------------------------------------
+   Ring geometry & linear/circular write planning
+   ----------------------------------------------------------------------- */
+
+uint64_t zinf_storage_ring_capacity(const zinf_ctx_t *ctx) {
+    if (!ctx) return 0u;
+    return calc_ring_capacity(ctx, ctx->metadata_sectors, ctx->mirror_count, ctx->mirror_offset);
+}
+
+uint64_t zinf_storage_committed_sectors(const zinf_ctx_t *ctx, uint64_t *first_sector_out) {
+    if (!ctx) return 0u;
+    uint64_t meta = (uint64_t)ctx->metadata_sectors;
+    if (ctx->last_sector < meta) {
+        if (first_sector_out) *first_sector_out = meta;
+        return 0u;
+    }
+    if ((ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_WRAPPED) != 0u) {
+        uint64_t rcap = zinf_storage_ring_capacity(ctx);
+        if (rcap == 0u || ctx->tail_sector < meta || ctx->tail_sector - meta >= rcap)
+            return 0u;
+        uint64_t ring_end = meta + rcap - 1u;
+        if (first_sector_out) *first_sector_out = ctx->tail_sector;
+        if (ctx->last_sector >= ctx->tail_sector) {
+            return ctx->last_sector - ctx->tail_sector + 1u;
+        }
+        return (ring_end - ctx->tail_sector + 1u) + (ctx->last_sector - meta + 1u);
+    }
+    if (first_sector_out) *first_sector_out = meta;
+    return ctx->last_sector - meta + 1u;
+}
+
+uint64_t zinf_storage_next_logical_sector(const zinf_ctx_t *ctx, uint64_t lba) {
+    if (!ctx) return lba + 1u;
+    if ((ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_MODE) != 0u) {
+        uint64_t meta = (uint64_t)ctx->metadata_sectors;
+        uint64_t rcap = zinf_storage_ring_capacity(ctx);
+        if (rcap > 0u && lba >= meta) {
+            return meta + ((lba - meta) + 1u) % rcap;
+        }
+    }
+    return lba + 1u;
+}
+
+uint8_t zinf_storage_plan_write(const zinf_ctx_t *ctx, size_t num_chunks, zinf_write_plan_t *plan) {
+    if (!ctx || !plan || num_chunks == 0u) return STORAGE_ERR_PARAM;
+    memset(plan, 0, sizeof(*plan));
+
+    if ((ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_MODE) == 0u) {
+        if (ctx->last_sector == UINT64_MAX) return STORAGE_ERR_FULL;
+        uint64_t base = ctx->last_sector + 1u;
+        uint8_t brc = zinf_storage_bounds_check(ctx, base, num_chunks);
+        if (brc != STORAGE_OK) return brc;
+
+        plan->ring_len     = 0u;
+        plan->first_lba    = base;
+        plan->final_last   = base + (uint64_t)num_chunks - 1u;
+        plan->final_tail   = 0u;
+        plan->final_wraps  = 0u;
+        plan->final_flags  = ctx->ckpt_flags;
+        plan->needs_retire = false;
+        return STORAGE_OK;
+    }
+
+    uint64_t meta = (uint64_t)ctx->metadata_sectors;
+    uint64_t rcap = zinf_storage_ring_capacity(ctx);
+    if (rcap == 0u || (uint64_t)num_chunks > rcap) return STORAGE_ERR_FULL;
+
+    uint64_t cur_tail  = meta;
+    uint64_t cur_count = zinf_storage_committed_sectors(ctx, &cur_tail);
+
+    uint64_t first_lba = (cur_count == 0u)
+                         ? meta
+                         : (meta + ((ctx->last_sector - meta) + 1u) % rcap);
+    uint64_t final_last = meta + ((first_lba - meta) + (uint64_t)(num_chunks - 1u)) % rcap;
+    uint64_t first_idx  = first_lba - meta;
+    uint32_t wrap_delta = ((cur_count > 0u && first_lba == meta) ||
+                           (first_idx + (uint64_t)num_chunks > rcap)) ? 1u : 0u;
+    uint64_t evict      = (cur_count + (uint64_t)num_chunks > rcap)
+                          ? (cur_count + (uint64_t)num_chunks - rcap) : 0u;
+
+    uint16_t base_flags = (uint16_t)(ctx->ckpt_flags & (uint16_t)(~ZINF_CKPT_FLAG_RING_WRAPPED));
+
+    if (evict > 0u) {
+        plan->needs_retire = true;
+        if (evict >= cur_count) {
+            /* Single batch overwrites every existing sector: retire to empty first */
+            plan->retire_last  = meta - 1u;
+            plan->retire_tail  = 0u;
+            plan->retire_flags = base_flags;
+            if (first_lba == meta) {
+                plan->final_tail  = 0u;
+                plan->final_flags = base_flags;
+            } else {
+                plan->final_tail  = first_lba;
+                plan->final_flags = (uint16_t)(base_flags | ZINF_CKPT_FLAG_RING_WRAPPED);
+            }
+        } else {
+            uint64_t new_tail = meta + ((cur_tail - meta) + evict) % rcap;
+            plan->retire_last  = ctx->last_sector;
+            plan->retire_tail  = new_tail;
+            plan->retire_flags = (uint16_t)(base_flags | ZINF_CKPT_FLAG_RING_WRAPPED);
+            plan->final_tail   = new_tail;
+            plan->final_flags  = (uint16_t)(base_flags | ZINF_CKPT_FLAG_RING_WRAPPED);
+        }
+    } else {
+        plan->needs_retire = false;
+        plan->final_tail   = ((ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_WRAPPED) != 0u)
+                             ? ctx->tail_sector : 0u;
+        plan->final_flags  = ctx->ckpt_flags;
+    }
+
+    plan->ring_len    = rcap;
+    plan->first_lba   = first_lba;
+    plan->final_last  = final_last;
+    plan->final_wraps = ctx->ring_wraps + wrap_delta;
+    return STORAGE_OK;
+}
+
+uint64_t zinf_storage_plan_lba(const zinf_ctx_t *ctx, const zinf_write_plan_t *plan, size_t idx) {
+    if (!ctx || !plan) return 0u;
+    if ((ctx->ckpt_flags & ZINF_CKPT_FLAG_RING_MODE) != 0u && plan->ring_len > 0u) {
+        uint64_t meta = (uint64_t)ctx->metadata_sectors;
+        return meta + ((plan->first_lba - meta) + (uint64_t)idx) % plan->ring_len;
+    }
+    return plan->first_lba + (uint64_t)idx;
 }
 
 /* -----------------------------------------------------------------------
@@ -862,11 +1115,18 @@ static uint8_t write_batch(zinf_ctx_t *ctx, uint8_t *buffer, size_t len, uint8_t
     }
     size_t num_chunks = 1u + (len - 1u) / capacity;
 
-    if (last_log_index == UINT64_MAX) return STORAGE_ERR_FULL;
-    uint64_t base_write_cursor = last_log_index + 1u;
-
-    rc = zinf_storage_bounds_check(ctx, base_write_cursor, num_chunks);
+    (void)last_log_index;
+    zinf_write_plan_t plan;
+    rc = zinf_storage_plan_write(ctx, num_chunks, &plan);
     if (rc != STORAGE_OK) return rc;
+
+    /* Barrier 0 (ring overwrite only): retire old sectors before touching their LBAs */
+    if (plan.needs_retire) {
+        rc = zinf_storage_commit_checkpoint_ex(ctx, plan.retire_last, ctx->next_seq,
+                                               plan.retire_flags, ctx->ring_wraps,
+                                               plan.retire_tail);
+        if (rc != STORAGE_OK) return rc;
+    }
 
     uint8_t degraded = 0u;
     uint8_t sector[SECTOR_SIZE];
@@ -884,9 +1144,10 @@ static uint8_t write_batch(zinf_ctx_t *ctx, uint8_t *buffer, size_t len, uint8_t
         uint32_t crc = zinf_crc32(sector, HEADER_SIZE + PAYLOAD_SIZE);
         wr_u32_le(sector + SECTOR_SIZE - 4u, crc);
 
+        uint64_t target_lba = zinf_storage_plan_lba(ctx, &plan, i);
         uint8_t written = 0u;
         for (uint8_t m = 0; m < ctx->mirror_count; m++) {
-            uint8_t mrc = zinf_storage_write_mirror(ctx, base_write_cursor + i, m, sector, &written, &degraded);
+            uint8_t mrc = zinf_storage_write_mirror(ctx, target_lba, m, sector, &written, &degraded);
             if (mrc != STORAGE_OK) return mrc;
         }
         if (!written) return STORAGE_ERR_DRIVER;
@@ -896,9 +1157,10 @@ static uint8_t write_batch(zinf_ctx_t *ctx, uint8_t *buffer, size_t len, uint8_t
     rc = zinf_storage_sync(ctx);
     if (rc != STORAGE_OK) return rc;
 
-    uint64_t new_last = base_write_cursor + (uint64_t)num_chunks - 1u;
     uint64_t added_records = record_size ? (uint64_t)(len / record_size) : 0u;
-    uint8_t  set_rc = zinf_storage_commit_checkpoint(ctx, new_last, ctx->next_seq + added_records);
+    uint8_t  set_rc = zinf_storage_commit_checkpoint_ex(
+        ctx, plan.final_last, ctx->next_seq + added_records,
+        plan.final_flags, plan.final_wraps, plan.final_tail);
     if (set_rc != STORAGE_OK) return set_rc;
     return degraded ? STORAGE_WARN_DEGRADED : STORAGE_OK;
 }

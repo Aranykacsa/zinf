@@ -41,12 +41,70 @@ uint8_t zinf_format(zinf_ctx_t *ctx) {
     return log_format_v5(ctx);
 }
 
+uint8_t zinf_format_ring(zinf_ctx_t *ctx) {
+    return log_format_v5_ex(ctx, ZINF_FMT_RING);
+}
+
+uint8_t zinf_format_ex(zinf_ctx_t *ctx, uint16_t format_flags) {
+    return log_format_v5_ex(ctx, format_flags);
+}
+
 uint8_t zinf_open(zinf_ctx_t *ctx) {
     return log_open_volume(ctx, false);
 }
 
 uint8_t zinf_open_readonly(zinf_ctx_t *ctx) {
     return log_open_volume(ctx, true);
+}
+
+uint8_t zinf_close_ctx(zinf_ctx_t *ctx) {
+    if (!ctx || !ctx->driver) return STORAGE_ERR_PARAM;
+    uint8_t sync_rc = STORAGE_OK;
+    if (ctx->is_open) {
+        sync_rc = zinf_storage_sync(ctx);
+    }
+    if (ctx->driver->deinit) {
+        ctx->driver->deinit(ctx->driver);
+    }
+    ctx->is_open          = 0u;
+    ctx->bad_sector_count = 0u;
+    return sync_rc;
+}
+
+uint8_t zinf_remount(zinf_ctx_t *ctx, bool auto_format_if_blank, uint16_t format_flags) {
+    if (!ctx || !ctx->driver || !ctx->driver->init) return STORAGE_ERR_PARAM;
+
+    if (ctx->is_open) {
+        (void)zinf_close_ctx(ctx);
+    } else if (ctx->driver->deinit) {
+        ctx->driver->deinit(ctx->driver);
+    }
+
+    uint64_t saved_raid_offset = ctx->raid_offset;
+    uint8_t  saved_mirrors     = ctx->mirror_count;
+    uint8_t  saved_meta        = ctx->metadata_sectors;
+
+    zinf_ctx_init_defaults(ctx);
+    if (saved_raid_offset > 0u) {
+        ctx->raid_offset   = saved_raid_offset;
+        ctx->mirror_offset = saved_raid_offset;
+    }
+    if (saved_mirrors > 0u) ctx->mirror_count     = saved_mirrors;
+    if (saved_meta >= 2u)   ctx->metadata_sectors = saved_meta;
+
+    if (ctx->driver->init(ctx->driver) != DRIVER_OK)
+        return STORAGE_ERR_DRIVER;
+
+    uint8_t rc = zinf_open(ctx);
+    if (rc == STORAGE_ERR_INVALID_FORMAT && auto_format_if_blank) {
+        if (ctx->driver->total_sectors > (uint64_t)ctx->metadata_sectors && ctx->mirror_count > 0u) {
+            ctx->mirror_offset = (ctx->driver->total_sectors - (uint64_t)ctx->metadata_sectors)
+                                 / (uint64_t)ctx->mirror_count;
+            ctx->raid_offset   = ctx->mirror_offset;
+        }
+        return zinf_format_ex(ctx, format_flags);
+    }
+    return rc;
 }
 
 uint8_t init_log_sector(zinf_ctx_t *ctx) {
@@ -169,13 +227,19 @@ uint8_t raid_sensor_values(zinf_ctx_t *ctx, sensor_t *buffer, size_t len) {
     uint64_t last_log_index = 0u;
     uint8_t  rc = log_get_last_sector(ctx, &last_log_index);
     if (rc != STORAGE_OK) return rc;
+    (void)last_log_index;
 
     size_t num_chunks = 1u + (len - 1u) / SENSORS_PER_SECT;
-    if (last_log_index == UINT64_MAX) return STORAGE_ERR_FULL;
-    uint64_t base_cursor = last_log_index + 1u;
-
-    rc = zinf_storage_bounds_check(ctx, base_cursor, num_chunks);
+    zinf_write_plan_t plan;
+    rc = zinf_storage_plan_write(ctx, num_chunks, &plan);
     if (rc != STORAGE_OK) return rc;
+
+    if (plan.needs_retire) {
+        rc = zinf_storage_commit_checkpoint_ex(ctx, plan.retire_last, ctx->next_seq,
+                                               plan.retire_flags, ctx->ring_wraps,
+                                               plan.retire_tail);
+        if (rc != STORAGE_OK) return rc;
+    }
 
     uint8_t degraded = 0u;
     uint8_t sector[SECTOR_SIZE];
@@ -199,9 +263,10 @@ uint8_t raid_sensor_values(zinf_ctx_t *ctx, sensor_t *buffer, size_t len) {
         sector[SECTOR_SIZE - 2] = (uint8_t)((crc >> 16) & 0xFFu);
         sector[SECTOR_SIZE - 1] = (uint8_t)((crc >> 24) & 0xFFu);
 
+        uint64_t target_lba = zinf_storage_plan_lba(ctx, &plan, i);
         uint8_t written = 0u;
         for (uint8_t m = 0; m < ctx->mirror_count; m++) {
-            uint8_t mrc = zinf_storage_write_mirror(ctx, base_cursor + i, m, sector, &written, &degraded);
+            uint8_t mrc = zinf_storage_write_mirror(ctx, target_lba, m, sector, &written, &degraded);
             if (mrc != STORAGE_OK) return mrc;
         }
         if (!written) return STORAGE_ERR_DRIVER;
@@ -211,8 +276,8 @@ uint8_t raid_sensor_values(zinf_ctx_t *ctx, sensor_t *buffer, size_t len) {
     rc = zinf_storage_sync(ctx);
     if (rc != STORAGE_OK) return rc;
 
-    uint64_t new_last = base_cursor + (uint64_t)num_chunks - 1u;
-    rc = zinf_storage_commit_checkpoint(ctx, new_last, ctx->next_seq + (uint64_t)len);
+    rc = zinf_storage_commit_checkpoint_ex(ctx, plan.final_last, ctx->next_seq + (uint64_t)len,
+                                           plan.final_flags, plan.final_wraps, plan.final_tail);
     if (rc != STORAGE_OK) return rc;
 
     return degraded ? STORAGE_WARN_DEGRADED : STORAGE_OK;
@@ -232,11 +297,10 @@ uint8_t zinf_write_record(zinf_ctx_t *ctx, uint8_t type_id,
     uint8_t  rc = log_get_last_sector(ctx, &last_log_index);
     if (rc != STORAGE_OK) return rc;
     if (ctx->format_version != META_FORMAT_VER) return STORAGE_ERR_UNSUPPORTED_VERSION;
+    (void)last_log_index;
 
-    if (last_log_index == UINT64_MAX) return STORAGE_ERR_FULL;
-    uint64_t target = last_log_index + 1u;
-
-    rc = zinf_storage_bounds_check(ctx, target, 1u);
+    zinf_write_plan_t plan;
+    rc = zinf_storage_plan_write(ctx, 1u, &plan);
     if (rc != STORAGE_OK) return rc;
 
     if (ctx->boot_session == 0u) ctx->boot_session = 1u;
@@ -247,6 +311,14 @@ uint8_t zinf_write_record(zinf_ctx_t *ctx, uint8_t type_id,
         return STORAGE_ERR_PARAM;
     zinf_typed_sector_finish(sector);
 
+    if (plan.needs_retire) {
+        rc = zinf_storage_commit_checkpoint_ex(ctx, plan.retire_last, ctx->next_seq,
+                                               plan.retire_flags, ctx->ring_wraps,
+                                               plan.retire_tail);
+        if (rc != STORAGE_OK) return rc;
+    }
+
+    uint64_t target  = zinf_storage_plan_lba(ctx, &plan, 0u);
     uint8_t written  = 0u;
     uint8_t degraded = 0u;
     for (uint8_t m = 0; m < ctx->mirror_count; m++) {
@@ -258,7 +330,8 @@ uint8_t zinf_write_record(zinf_ctx_t *ctx, uint8_t type_id,
     rc = zinf_storage_sync(ctx);
     if (rc != STORAGE_OK) return rc;
 
-    rc = zinf_storage_commit_checkpoint(ctx, target, ctx->next_seq + 1u);
+    rc = zinf_storage_commit_checkpoint_ex(ctx, plan.final_last, ctx->next_seq + 1u,
+                                           plan.final_flags, plan.final_wraps, plan.final_tail);
     if (rc != STORAGE_OK) return rc;
 
     return degraded ? STORAGE_WARN_DEGRADED : STORAGE_OK;
@@ -419,4 +492,282 @@ uint8_t zinf_scrub(zinf_ctx_t *ctx, uint64_t start, uint64_t end,
     }
 
     return STORAGE_OK;
+}
+
+static void scrub_one_sector(zinf_ctx_t *ctx, uint64_t logical, zinf_scrub_report_t *report) {
+    zinf_sector_health_t health;
+    zinf_check_sector(ctx, logical, &health);
+
+    if (report) report->checked++;
+
+    uint8_t limit = (ctx->mirror_count < MAX_MIRRORS)
+                    ? ctx->mirror_count : (uint8_t)MAX_MIRRORS;
+
+    uint8_t ok_before = health.valid_count;
+    uint8_t active = 0u;
+    for (uint8_t m = 0; m < limit; m++)
+        if (health.status[m] != ZINF_MIRROR_BLACKLIST) active++;
+
+    if (ok_before == active && active > 0u) {
+        if (report) report->healthy++;
+        return;
+    }
+
+    uint8_t rc = recover_from_health(ctx, logical, &health);
+    if (report) {
+        if (rc == STORAGE_ERR_UNRECOVERABLE)
+            report->unrecoverable++;
+        else if (rc != STORAGE_OK)
+            report->repair_failed++;
+        else
+            report->repaired++;
+    }
+}
+
+uint8_t zinf_scrub_volume(zinf_ctx_t *ctx, zinf_scrub_report_t *report) {
+    if (!ctx) return STORAGE_ERR_PARAM;
+    if (!ctx->is_open) return STORAGE_ERR_NOT_OPEN;
+
+    if (report) {
+        memset(report, 0, sizeof(*report));
+    }
+
+    uint64_t first = 0u;
+    uint64_t count = zinf_storage_committed_sectors(ctx, &first);
+    uint64_t lba   = first;
+    for (uint64_t i = 0u; i < count; i++) {
+        scrub_one_sector(ctx, lba, report);
+        lba = zinf_storage_next_logical_sector(ctx, lba);
+    }
+    return STORAGE_OK;
+}
+
+/* -----------------------------------------------------------------------
+   Embedded readback / telemetry offload cursor (zero dynamic allocation)
+   ----------------------------------------------------------------------- */
+
+static inline uint16_t api_rd16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t api_rd32(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t api_rd64(const uint8_t *p) {
+    return (uint64_t)p[0]
+         | ((uint64_t)p[1] << 8)
+         | ((uint64_t)p[2] << 16)
+         | ((uint64_t)p[3] << 24)
+         | ((uint64_t)p[4] << 32)
+         | ((uint64_t)p[5] << 40)
+         | ((uint64_t)p[6] << 48)
+         | ((uint64_t)p[7] << 56);
+}
+
+static bool api_is_all_zero(const uint8_t *p, size_t len) {
+    for (size_t i = 0u; i < len; i++) {
+        if (p[i] != 0u) return false;
+    }
+    return true;
+}
+
+static bool reader_load_next_sector(zinf_reader_t *r) {
+    while (r->sectors_remaining > 0u) {
+        uint64_t lba = r->cur_sector;
+        r->cur_sector = zinf_storage_next_logical_sector(r->ctx, lba);
+        r->sectors_remaining--;
+
+        uint8_t hdr = 0u;
+        if (raid_read_with_header(r->ctx, lba, r->sector_buf, &hdr) != STORAGE_OK) {
+            r->skipped_sectors++;
+            continue;
+        }
+
+        r->loaded_sector = lba;
+        r->cur_hdr       = hdr;
+
+        if (hdr == ZINF_HDR_TYPED_RECORDS) {
+            uint32_t sess  = api_rd32(r->sector_buf + 0u);
+            uint64_t fseq  = api_rd64(r->sector_buf + 4u);
+            uint16_t cnt   = api_rd16(r->sector_buf + 12u);
+            uint16_t used  = api_rd16(r->sector_buf + 14u);
+            uint16_t max_u = (uint16_t)(PAYLOAD_SIZE - ZINF_TYPED_SECT_HDR_SIZE);
+            if (used > max_u) {
+                r->skipped_sectors++;
+                continue;
+            }
+            if (cnt == 0u || used == 0u) continue;
+            r->cur_boot_session = sess;
+            r->next_seq_hint    = fseq;
+            r->cur_rec_idx      = 0u;
+            r->cur_rec_count    = cnt;
+            r->cur_byte_off     = (uint16_t)ZINF_TYPED_SECT_HDR_SIZE;
+            r->cur_used_bytes   = used;
+            r->sector_loaded    = 1u;
+            return true;
+        }
+
+        if (hdr == ZINF_HDR_COUNTED_SENSOR) {
+            uint16_t max_rec = (uint16_t)((PAYLOAD_SIZE - 2u) / 8u);
+            uint16_t cnt     = api_rd16(r->sector_buf + PAYLOAD_SIZE - 2u);
+            if (cnt > max_rec) cnt = max_rec;
+            if (cnt == 0u) continue;
+            r->cur_boot_session = 0u;
+            r->cur_rec_idx      = 0u;
+            r->cur_rec_count    = cnt;
+            r->cur_byte_off     = 0u;
+            r->cur_used_bytes   = (uint16_t)(cnt * 8u);
+            r->sector_loaded    = 1u;
+            return true;
+        }
+
+        if (hdr == ZINF_HDR_LEGACY_SENSOR) {
+            uint16_t max_rec = (uint16_t)(PAYLOAD_SIZE / 8u);
+            r->cur_boot_session = 0u;
+            r->cur_rec_idx      = 0u;
+            r->cur_rec_count    = max_rec;
+            r->cur_byte_off     = 0u;
+            r->cur_used_bytes   = (uint16_t)(max_rec * 8u);
+            r->sector_loaded    = 1u;
+            return true;
+        }
+    }
+
+    r->sector_loaded = 0u;
+    return false;
+}
+
+uint8_t zinf_reader_init(zinf_reader_t *r, zinf_ctx_t *ctx) {
+    if (!r || !ctx) return STORAGE_ERR_PARAM;
+    if (!ctx->is_open) return STORAGE_ERR_NOT_OPEN;
+
+    memset(r, 0, sizeof(*r));
+    r->ctx = ctx;
+
+    uint64_t first = 0u;
+    r->sectors_remaining = zinf_storage_committed_sectors(ctx, &first);
+    r->cur_sector        = first;
+    return STORAGE_OK;
+}
+
+uint8_t zinf_reader_next(zinf_reader_t *r, zinf_record_view_t *out) {
+    if (!r || !r->ctx || !out) return STORAGE_ERR_PARAM;
+
+    for (;;) {
+        if (!r->sector_loaded) {
+            if (!reader_load_next_sector(r)) return STORAGE_ERR_EOF;
+        }
+
+        if (r->cur_hdr == ZINF_HDR_TYPED_RECORDS) {
+            uint16_t limit = (uint16_t)(ZINF_TYPED_SECT_HDR_SIZE + r->cur_used_bytes);
+            if (r->cur_rec_idx >= r->cur_rec_count ||
+                r->cur_byte_off + ZINF_TYPED_REC_HDR_SIZE > limit) {
+                r->sector_loaded = 0u;
+                continue;
+            }
+
+            const uint8_t *rec = r->sector_buf + r->cur_byte_off;
+            uint8_t  type_id   = rec[0];
+            uint8_t  tb        = (uint8_t)(rec[1] & ZINF_TIME_MASK);
+            uint16_t wire_len  = api_rd16(rec + 2u);
+            uint16_t ts_bytes  = (tb != ZINF_TIME_NONE) ? (uint16_t)ZINF_TYPED_TS_SIZE : 0u;
+            uint32_t rec_total = (uint32_t)ZINF_TYPED_REC_HDR_SIZE + (uint32_t)ts_bytes + (uint32_t)wire_len;
+
+            if ((uint32_t)r->cur_byte_off + rec_total > (uint32_t)limit) {
+                r->sector_loaded = 0u;
+                continue;
+            }
+
+            uint64_t ts_val = (ts_bytes > 0u) ? api_rd64(rec + ZINF_TYPED_REC_HDR_SIZE) : 0u;
+            const uint8_t *wire_ptr = rec + ZINF_TYPED_REC_HDR_SIZE + ts_bytes;
+
+            out->seq          = r->next_seq_hint++;
+            out->sector       = r->loaded_sector;
+            out->boot_session = r->cur_boot_session;
+            out->record_index = r->cur_rec_idx++;
+            out->type_id      = type_id;
+            out->time_base    = tb;
+            out->timestamp    = ts_val;
+            out->wire_len     = wire_len;
+            out->wire         = wire_ptr;
+
+            r->cur_byte_off = (uint16_t)(r->cur_byte_off + (uint16_t)rec_total);
+            if (r->cur_rec_idx >= r->cur_rec_count || r->cur_byte_off >= limit) {
+                r->sector_loaded = 0u;
+            }
+            return STORAGE_OK;
+        }
+
+        if (r->cur_hdr == ZINF_HDR_COUNTED_SENSOR || r->cur_hdr == ZINF_HDR_LEGACY_SENSOR) {
+            while (r->cur_rec_idx < r->cur_rec_count) {
+                const uint8_t *rec = r->sector_buf + r->cur_byte_off;
+                uint16_t idx = r->cur_rec_idx++;
+                r->cur_byte_off = (uint16_t)(r->cur_byte_off + 8u);
+
+                if (r->cur_hdr == ZINF_HDR_LEGACY_SENSOR && api_is_all_zero(rec, 8u)) {
+                    continue;
+                }
+
+                out->seq          = r->next_seq_hint++;
+                out->sector       = r->loaded_sector;
+                out->boot_session = 0u;
+                out->record_index = idx;
+                out->type_id      = 1u;
+                out->time_base    = ZINF_TIME_NONE;
+                out->timestamp    = 0u;
+                out->wire_len     = 8u;
+                out->wire         = rec;
+
+                if (r->cur_rec_idx >= r->cur_rec_count) r->sector_loaded = 0u;
+                return STORAGE_OK;
+            }
+            r->sector_loaded = 0u;
+            continue;
+        }
+
+        r->sector_loaded = 0u;
+    }
+}
+
+uint8_t zinf_reader_seek_seq(zinf_reader_t *r, uint64_t min_seq) {
+    if (!r || !r->ctx) return STORAGE_ERR_PARAM;
+
+    uint8_t rc = zinf_reader_init(r, r->ctx);
+    if (rc != STORAGE_OK) return rc;
+    if (min_seq == 0u) return STORAGE_OK;
+
+    for (;;) {
+        if (!r->sector_loaded) {
+            if (!reader_load_next_sector(r)) return STORAGE_ERR_EOF;
+            /* Fast sector skip for 0x82 typed sectors */
+            if (r->cur_hdr == ZINF_HDR_TYPED_RECORDS &&
+                r->next_seq_hint + (uint64_t)r->cur_rec_count <= min_seq) {
+                r->next_seq_hint += (uint64_t)r->cur_rec_count;
+                r->sector_loaded  = 0u;
+                continue;
+            }
+        }
+
+        /* Save position right before inspecting next record so caller receives it on next() */
+        uint64_t saved_seq_hint = r->next_seq_hint;
+        uint16_t saved_rec_idx  = r->cur_rec_idx;
+        uint16_t saved_byte_off = r->cur_byte_off;
+        uint8_t  saved_loaded   = r->sector_loaded;
+
+        zinf_record_view_t view;
+        rc = zinf_reader_next(r, &view);
+        if (rc != STORAGE_OK) return rc;
+
+        if (view.seq >= min_seq) {
+            r->next_seq_hint = saved_seq_hint;
+            r->cur_rec_idx   = saved_rec_idx;
+            r->cur_byte_off  = saved_byte_off;
+            r->sector_loaded = saved_loaded;
+            return STORAGE_OK;
+        }
+    }
 }
