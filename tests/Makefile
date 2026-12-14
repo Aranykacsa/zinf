@@ -79,7 +79,7 @@ $(OUT): $(SRC) framework.h $(wildcard $(SRCDIR)/config/*.h $(SRCDIR)/include/*.h
 run: $(OUT)
 	./$(OUT)
 
-$(CSV_OUT): $(CSV_SRC)
+$(CSV_OUT): $(CSV_SRC) $(wildcard $(SRCDIR)/config/*.h $(SRCDIR)/include/*.h $(SRCDIR)/core/*/*.h $(SRCDIR)/drivers/*/*.h)
 	$(CC) $(CFLAGS) $(CSV_SRC) -o $(CSV_OUT) $(XLSX_LIBS)
 
 csv: $(CSV_OUT)
@@ -88,7 +88,7 @@ csv: $(CSV_OUT)
 csv-fuzz: $(CSV_OUT)
 	./$(CSV_OUT) -M -R -n 1000000 -r 42 -o fault_results_fuzz
 
-$(REAL_OUT): $(REAL_SRC)
+$(REAL_OUT): $(REAL_SRC) $(wildcard $(SRCDIR)/config/*.h $(SRCDIR)/include/*.h $(SRCDIR)/core/*/*.h $(SRCDIR)/drivers/*/*.h)
 	$(CC) $(CFLAGS) $(REAL_SRC) -o $(REAL_OUT) -lm
 
 realistic: $(REAL_OUT)
@@ -97,13 +97,15 @@ realistic: $(REAL_OUT)
 realistic-brutal: $(REAL_OUT)
 	./$(REAL_OUT) -n 5000 -e 0.05 -v
 
-$(ADV_OUT): $(ADV_SRC)
+$(ADV_OUT): $(ADV_SRC) $(wildcard $(SRCDIR)/config/*.h $(SRCDIR)/include/*.h $(SRCDIR)/core/*/*.h $(SRCDIR)/drivers/*/*.h)
 	$(CC) $(CFLAGS) $(ADV_SRC) -o $(ADV_OUT) $(XLSX_LIBS) -lm
 
 advanced: $(ADV_OUT)
 	./$(ADV_OUT) -o advanced_results
 
 clean:
-	rm -f $(OUT) $(CSV_OUT) $(REAL_OUT) $(ADV_OUT) *.csv.gz advanced_results.xlsx \
+	rm -f $(OUT) $(CSV_OUT) $(REAL_OUT) $(ADV_OUT) \
+	      fault_results.csv fault_results.csv.gz fault_results_fuzz.csv.gz \
+	      advanced_results.xlsx \
 	      /var/tmp/zinf_test.img /var/tmp/zinf_fault.img /var/tmp/zinf_csv_fault.img \
 	      /var/tmp/zinf_advanced_loopback.img

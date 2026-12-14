@@ -13,4 +13,3 @@ Read the [backlog](docs/backlog.md) at the start of every project task. Througho
 - Consult the [data format](docs/data-formats.md) when interpreting stored bytes. The [Python generator](tools/zinf_gen.py) produces the C configuration from [zinf.yaml](zinf.yaml).
 - Follow the [developer guide](docs/developer-guide.md) to trace writes, reads, and exports and to verify each layer.
 - Use the [documentation index](docs/index.md) for the public API, drivers, and embedded porting instructions.
-- [MEMORY.md](MEMORY.md) records an earlier project snapshot. Track current work in the backlog.

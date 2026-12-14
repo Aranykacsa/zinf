@@ -1,5 +1,7 @@
 # Build artifacts
 /build/
+/target/
+crates/target/
 examples/*/build/
 tests/renode/baremetal_fw/build/
 tests/renode/zephyr_build/
@@ -9,11 +11,18 @@ obj/
 # Compiled binaries
 src/zinf_cli
 src/zinf
+src/zinf_probe
 tests/run_tests
 tests/run_fault_csv
+tests/run_realistic
+tests/run_advanced
 
-# Generated test outputs
+# Generated test outputs & disk images
 tests/fault_results.csv
+tests/*.csv.gz
+tests/advanced_results.xlsx
+zinf-studio/src-tauri/zinf_data.csv
+*.img
 
 # Temporary output from decoder
 /src/.out/
@@ -22,5 +31,4 @@ tests/fault_results.csv
 .DS_Store
 *.swp
 .claude/
-
-src/testdisk.img
+.project
