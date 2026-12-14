@@ -57,7 +57,8 @@ static void sensor_generate(sensor_t *s, uint32_t tick) {
 }
 
 static uint64_t compute_raid_offset(const char *devpath) {
-    if (zinf_ctx->driver == &ram_driver) return (CSV_IMG_SECTS - 2) / zinf_ctx->mirror_count;
+    uint64_t meta = zinf_ctx->metadata_sectors ? zinf_ctx->metadata_sectors : (uint64_t)ZINF_METADATA_SECTORS;
+    if (zinf_ctx->driver == &ram_driver) return (CSV_IMG_SECTS - meta) / zinf_ctx->mirror_count;
 
     int fd = open(devpath, O_RDONLY);
     if (fd < 0) { perror("open"); return 30u; }
@@ -71,9 +72,9 @@ static uint64_t compute_raid_offset(const char *devpath) {
     close(fd);
 
     uint64_t total_sectors = bytes / SECTOR_SIZE;
-    if (total_sectors < 32) return 4u;
+    if (total_sectors <= meta + 8u) return 4u;
 
-    uint64_t usable = total_sectors - 2u;
+    uint64_t usable = total_sectors - meta;
     uint64_t offset = (zinf_ctx->mirror_count > 0)
                       ? (usable / zinf_ctx->mirror_count) : 30u;
     if (offset < 8u) offset = 8u;
@@ -380,16 +381,19 @@ static uint64_t detect_total_sectors(const char *path) {
 static int run_reader(const char *img) {
     uint64_t total = detect_total_sectors(img);
     if (total == 0) { printf("Could not read '%s'.\n", img); return 1; }
-    uint64_t usable = (total > 2) ? (total - 2) : 0;
+    uint64_t meta = zinf_ctx->metadata_sectors ? zinf_ctx->metadata_sectors : (uint64_t)ZINF_METADATA_SECTORS;
+    uint64_t usable = (total > meta) ? (total - meta) : 0;
     uint64_t offset = (zinf_ctx->mirror_count > 0)
                       ? (usable / zinf_ctx->mirror_count) : 0;
     printf("Image          : %s\n",      img);
+    printf("Format version : v%u\n",     (unsigned)META_FORMAT_VER);
     printf("Sector size    : %u\n",      (unsigned)SECTOR_SIZE);
     printf("Payload size   : %u\n",      (unsigned)PAYLOAD_SIZE);
+    printf("Metadata sects : %llu\n",    (unsigned long long)meta);
     printf("Mirrors        : %u\n",      (unsigned)zinf_ctx->mirror_count);
-    printf("Total sectors  : %llu\n",   (unsigned long long)total);
-    printf("Usable sectors : %llu\n",   (unsigned long long)usable);
-    printf("RAID offset    : %llu\n",   (unsigned long long)offset);
+    printf("Total sectors  : %llu\n",    (unsigned long long)total);
+    printf("Usable sectors : %llu\n",    (unsigned long long)usable);
+    printf("RAID offset    : %llu\n",    (unsigned long long)offset);
     return 0;
 }
 
@@ -474,12 +478,16 @@ static int run_format(const char *dev) {
         fprintf(stderr, "setup_storage failed (%u)\n", (unsigned)rc);
         return 1;
     }
-    rc = init_log_sector(zinf_ctx);
+    rc = zinf_format(zinf_ctx);
     if (rc != STORAGE_OK) {
-        fprintf(stderr, "init_log_sector failed (%u)\n", (unsigned)rc);
+        fprintf(stderr, "zinf_format failed (%u)\n", (unsigned)rc);
         return 1;
     }
-    printf("Done. %s is now a ZINF v%u partition.\n", dev, (unsigned)META_FORMAT_VER);
+    printf("Done. %s is now a ZINF v%u partition (metadata=%u, mirrors=%u, offset=%llu).\n",
+           dev, (unsigned)META_FORMAT_VER,
+           (unsigned)zinf_ctx->metadata_sectors,
+           (unsigned)zinf_ctx->mirror_count,
+           (unsigned long long)zinf_ctx->mirror_offset);
     return 0;
 }
 

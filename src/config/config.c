@@ -8,11 +8,19 @@ void zinf_ctx_init_defaults(zinf_ctx_t *ctx) {
     ctx->sector_size      = SECTOR_SIZE;
     ctx->mirror_count     = (uint8_t)RAID_MIRRORS;
     if (ctx->mirror_count > MAX_MIRRORS) ctx->mirror_count = (uint8_t)MAX_MIRRORS;
-    ctx->metadata_sectors = 2u;
+    ctx->metadata_sectors = 4u;
     ctx->log_sector       = 0u;
     if (ctx->raid_offset == 0u) ctx->raid_offset = 30u;
     ctx->mirror_offset    = ctx->raid_offset;
     ctx->bad_sector_count = 0u;
+    ctx->format_version   = 0u;
+    ctx->active_ckpt_slot = 0u;
+    ctx->is_open          = 0u;
+    ctx->generation       = 0u;
+    ctx->last_sector      = 0u;
+    ctx->next_seq         = 0u;
+    ctx->boot_session     = 0u;
+    ctx->msg_write_pos    = 0u;
 }
 
 /* Pack sensor_t into wire format (little-endian). */

@@ -8,11 +8,13 @@ CC = gcc
 CFLAGS = -Wall -Wextra -Wpedantic -Wshadow -Wundef \
          -std=c11 -O2 \
          -I. \
+         -I./include \
          -I./config \
          -I./core \
          -I./core/api \
          -I./core/storage \
          -I./core/helper \
+         -I./core/async \
          -I./platform \
          -I./drivers \
          -I./drivers/linux \
@@ -25,6 +27,7 @@ SRC = \
     core/api/api.c \
     core/storage/storage.c \
     core/helper/helper.c \
+    core/async/zinf_async.c \
     drivers/linux/*.c \
     drivers/mock/ram_driver.c
 
@@ -43,7 +46,7 @@ all: $(OUT)
 $(CFGDIR)/config.h $(CFGDIR)/config.c: $(YAML) $(TOOLS)/zinf_gen.py
 	$(PYTHON) $(TOOLS)/zinf_gen.py $(YAML) $(CFGDIR)/
 
-$(OUT): $(CFGDIR)/config.h
+$(OUT): $(SRC) $(CFGDIR)/config.h $(wildcard core/*/*.h drivers/*/*.h)
 	$(CC) $(CFLAGS) $(SRC) -o $(OUT)
 
 gen:

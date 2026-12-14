@@ -1,0 +1,24 @@
+/* Preconfigured STM32F4 Discovery overlay: SPI1 shared between SD card (PA4 CS)
+ * and a companion SPI sensor (PC4 CS). */
+/ {
+	aliases {
+		zinf-sd-cs = &zinf_sd_cs_pin;
+		zinf-sensor-cs = &zinf_sensor_cs_pin;
+	};
+
+	zinf_cs_gpios {
+		compatible = "gpio-leds";
+		zinf_sd_cs_pin: zinf_sd_cs {
+			gpios = <&gpioa 4 GPIO_ACTIVE_LOW>;
+		};
+		zinf_sensor_cs_pin: zinf_sensor_cs {
+			gpios = <&gpioc 4 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+&spi1 {
+	status = "okay";
+	pinctrl-0 = <&spi1_sck_pa5 &spi1_miso_pa6 &spi1_mosi_pa7>;
+	pinctrl-names = "default";
+};

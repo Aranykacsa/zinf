@@ -1,24 +1,8 @@
 /*
- * zinf-probe — detect a ZINF format v4 filesystem on a block device.
+ * zinf-probe — detect a ZINF filesystem (Format v4 or Format v5) on a block device.
  *
- * Usage (human):
- *   zinf-probe <device>
- *   Prints "zinf" and exits 0 if the device starts with the ZINF magic;
- *   exits 1 otherwise.
- *
- * Usage (udev IMPORT):
- *   zinf-probe --udev <device>
- *   On match: prints KEY=VALUE pairs for udev (ID_FS_TYPE, ID_FS_VERSION)
- *   and exits 0.
- *   On no match: exits 1 with no output.
- *
- * The udev rule in 99-zinf.rules uses the --udev form.
- *
- * Build:
- *   gcc -std=c11 -O2 -o zinf-probe tools/zinf-probe.c
- *
- * Install:
- *   sudo install -m 755 zinf-probe /usr/local/bin/zinf-probe
+ * Checks sector 0 (Checkpoint A / v4 primary metadata) and falls back to sector 1
+ * (Checkpoint B in Format v5) if sector 0 was torn by power loss.
  */
 
 #include <stdio.h>
@@ -27,7 +11,6 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Format v4 magic: bytes 0-3 = 'Z','I','N','F'; bytes 4-5 = version LE */
 static const uint8_t ZINF_MAGIC[4] = { 0x5A, 0x49, 0x4E, 0x46 };
 
 int main(int argc, char **argv) {
@@ -47,14 +30,25 @@ int main(int argc, char **argv) {
     int fd = open(dev, O_RDONLY);
     if (fd < 0) return 1;
 
-    uint8_t header[6];
-    ssize_t n = read(fd, header, sizeof(header));
+    uint8_t sectors[1024];
+    ssize_t n = read(fd, sectors, sizeof(sectors));
     close(fd);
 
-    if (n < 6) return 1;
-    if (memcmp(header, ZINF_MAGIC, 4) != 0) return 1;
+    uint16_t version = 0u;
+    int found = 0;
 
-    uint16_t version = (uint16_t)header[4] | ((uint16_t)header[5] << 8);
+    if (n >= 6 && memcmp(sectors, ZINF_MAGIC, 4) == 0) {
+        version = (uint16_t)sectors[4] | ((uint16_t)sectors[5] << 8);
+        found = 1;
+    } else if (n >= 518 && memcmp(sectors + 512, ZINF_MAGIC, 4) == 0) {
+        uint16_t v = (uint16_t)sectors[516] | ((uint16_t)sectors[517] << 8);
+        if (v >= 5u) {
+            version = v;
+            found = 1;
+        }
+    }
+
+    if (!found) return 1;
 
     if (udev_mode) {
         printf("ID_FS_TYPE=zinf\n");

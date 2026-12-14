@@ -457,6 +457,41 @@ static void test_scrub_range(void) {
     TEST_END("scrub_range");
 }
 
+static int fail_repair_write;
+static int repair_attempted;
+
+static int repair_write(driver_t *driver, uint64_t lba, const uint8_t *buf) {
+    repair_attempted = 1;
+    if (fail_repair_write) return DRIVER_ERR_IO;
+    return linux_driver.write_block(driver, lba, buf);
+}
+
+static int repair_read(driver_t *driver, uint64_t lba, uint8_t *buf) {
+    if (repair_attempted && lba == 2) return DRIVER_ERR_IO;
+    return linux_driver.read_block(driver, lba, buf);
+}
+
+static void test_failed_repair(void) {
+    for (fail_repair_write = 0; fail_repair_write <= 1; fail_repair_write++) {
+        ASSERT_EQ(fault_setup(2), 0);
+        sensor_t sample = {0};
+        ASSERT_EQ(raid_sensor_values(&g_fault_ctx, &sample, 1), STORAGE_OK);
+        ASSERT_EQ(corrupt_sector_bytes(2, 1, 1), 0);
+        driver_t injected = linux_driver;
+        injected.write_block = repair_write;
+        injected.read_block = repair_read;
+        g_fault_ctx.driver = &injected;
+        repair_attempted = 0;
+        zinf_scrub_report_t report;
+        ASSERT_EQ(zinf_scrub(&g_fault_ctx, 2, 2, &report), STORAGE_OK);
+        ASSERT_EQ(repair_attempted, 1);
+        ASSERT_EQ(report.repaired, 0);
+        ASSERT_EQ(report.repair_failed, 1);
+        ASSERT_EQ(report.unrecoverable, 0);
+        fault_teardown();
+    }
+}
+
 void run_fault_tests(void) {
     printf("\n--- Fault injection tests ---\n");
     test_fault_single_mirror_bitflip();
@@ -479,4 +514,5 @@ void run_fault_tests(void) {
     test_write_skips_blacklisted_mirror();
     /* Scrub test */
     test_scrub_range();
+    test_failed_repair();
 }

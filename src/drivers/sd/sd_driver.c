@@ -23,7 +23,10 @@
    ----------------------------------------------------------------------- */
 #define SD_CMD0     0u   /* GO_IDLE_STATE        — software reset, enter SPI mode */
 #define SD_CMD8     8u   /* SEND_IF_COND         — voltage/version check (SDv2) */
+#define SD_CMD9     9u   /* SEND_CSD             — read card-specific data (capacity) */
 #define SD_CMD12   12u   /* STOP_TRANSMISSION    — end multi-block read */
+#define SD_CMD13   13u   /* SEND_STATUS          — read card status (R2) */
+#define SD_CMD16   16u   /* SET_BLOCKLEN         — set block size to 512 for SDSC */
 #define SD_CMD17   17u   /* READ_SINGLE_BLOCK    */
 #define SD_CMD18   18u   /* READ_MULTIPLE_BLOCK  */
 #define SD_CMD24   24u   /* WRITE_BLOCK          */
@@ -56,6 +59,8 @@
 
 #define SD_MAX_RETRY        2000u
 #define SD_SECTOR_SIZE      512u
+#define SD_INIT_HZ          400000u
+#define SD_RUN_HZ           12000000u
 
 /* -----------------------------------------------------------------------
    Driver private context
@@ -77,11 +82,25 @@ static sd_ctx_t g_sd_ctx = {
    SPI helpers
    ----------------------------------------------------------------------- */
 
+static inline void bus_lock(sd_ctx_t *c) {
+    if (c->ops.bus_lock) c->ops.bus_lock(c->spi);
+}
+static inline void bus_unlock(sd_ctx_t *c) {
+    if (c->ops.bus_unlock) c->ops.bus_unlock(c->spi);
+}
 static inline void cs_high(sd_ctx_t *c) { c->ops.cs_set(c->spi, 0); }
 static inline void cs_low(sd_ctx_t *c)  { c->ops.cs_set(c->spi, 1); }
 
 static inline uint8_t spi_xfer(sd_ctx_t *c, uint8_t tx) {
     return c->ops.xfer(c->spi, tx);
+}
+
+/* Deassert CS, clock one trailing 0xFF so SD tri-states MISO on shared SPI
+   buses, then release the shared-bus lock. */
+static inline void sd_deselect_and_unlock(sd_ctx_t *c) {
+    cs_high(c);
+    spi_xfer(c, 0xFFu);
+    bus_unlock(c);
 }
 
 static void spi_tx(sd_ctx_t *c, const uint8_t *buf, size_t len) {
@@ -178,6 +197,42 @@ static int sd_wait_token(sd_ctx_t *c) {
 }
 
 /* -----------------------------------------------------------------------
+   CSD parsing (CMD9 — card capacity)
+   ----------------------------------------------------------------------- */
+
+static uint64_t sd_read_capacity_sectors(sd_ctx_t *c) {
+    uint8_t r1 = sd_send_cmd(c, SD_CMD9, 0);
+    if (r1 != 0x00u) return 0u;
+    if (sd_wait_token(c) != 0) return 0u;
+
+    uint8_t csd[16];
+    spi_rx(c, csd, sizeof(csd));
+    spi_xfer(c, 0xFFu); /* CRC high */
+    spi_xfer(c, 0xFFu); /* CRC low  */
+
+    uint8_t csd_structure = (uint8_t)(csd[0] >> 6);
+    if (csd_structure == 1u) {
+        /* CSD version 2.0 (SDHC / SDXC): capacity = (C_SIZE + 1) * 512 KiB */
+        uint32_t c_size = ((uint32_t)(csd[7] & 0x3Fu) << 16)
+                        | ((uint32_t)csd[8] << 8)
+                        | (uint32_t)csd[9];
+        return ((uint64_t)c_size + 1u) * 1024u;
+    } else if (csd_structure == 0u) {
+        /* CSD version 1.0 (SDSC) */
+        uint32_t read_bl_len = (uint32_t)(csd[5] & 0x0Fu);
+        uint32_t c_size = ((uint32_t)(csd[6] & 0x03u) << 10)
+                        | ((uint32_t)csd[7] << 2)
+                        | ((uint32_t)(csd[8] >> 6) & 0x03u);
+        uint32_t c_size_mult = ((uint32_t)(csd[9] & 0x03u) << 1)
+                             | ((uint32_t)(csd[10] >> 7) & 0x01u);
+        uint32_t shift = c_size_mult + 2u + read_bl_len;
+        if (shift < 9u || shift > 50u) return 0u;
+        return ((uint64_t)c_size + 1u) << (shift - 9u);
+    }
+    return 0u;
+}
+
+/* -----------------------------------------------------------------------
    Init
    ----------------------------------------------------------------------- */
 
@@ -186,16 +241,18 @@ static int sd_init(driver_t *self) {
 
     if (!c->ops.cs_set || !c->ops.xfer) return DRIVER_ERR_INIT;
 
+    bus_lock(c);
+    if (c->ops.set_speed) c->ops.set_speed(c->spi, SD_INIT_HZ);
     cs_high(c);
 
-    /* ≥74 clock cycles with CS high to enter SPI mode */
+    /* >=74 clock cycles with CS high to enter SPI mode */
     for (int i = 0; i < 10; i++) spi_xfer(c, 0xFFu);
 
     cs_low(c);
 
     /* CMD0 — software reset */
     uint8_t r1 = sd_send_cmd(c, SD_CMD0, 0);
-    if (r1 != SD_R1_IDLE) { cs_high(c); return DRIVER_ERR_INIT; }
+    if (r1 != SD_R1_IDLE) { sd_deselect_and_unlock(c); return DRIVER_ERR_INIT; }
 
     /* CMD8 — check voltage range (SDv2 detection) */
     int sdv2 = 0;
@@ -212,10 +269,10 @@ static int sd_init(driver_t *self) {
     uint32_t retry = 0;
     do {
         r1 = sd_send_acmd(c, SD_ACMD41, hcs_arg);
-        if (++retry > SD_MAX_RETRY) { cs_high(c); return DRIVER_ERR_INIT; }
+        if (++retry > SD_MAX_RETRY) { sd_deselect_and_unlock(c); return DRIVER_ERR_INIT; }
     } while (r1 == SD_R1_IDLE);
 
-    if (r1 != 0x00u) { cs_high(c); return DRIVER_ERR_INIT; }
+    if (r1 != 0x00u) { sd_deselect_and_unlock(c); return DRIVER_ERR_INIT; }
 
     /* CMD58 — read OCR to detect SDHC/SDXC (CCS bit 30) */
     c->is_hc = 0;
@@ -228,11 +285,21 @@ static int sd_init(driver_t *self) {
         }
     }
 
-    cs_high(c);
-    spi_xfer(c, 0xFFu); /* extra clock */
+    /* For SDSC cards, explicitly set 512-byte block length */
+    if (!c->is_hc) {
+        r1 = sd_send_cmd(c, SD_CMD16, SD_SECTOR_SIZE);
+        if (r1 != 0x00u) { sd_deselect_and_unlock(c); return DRIVER_ERR_INIT; }
+    }
 
-    self->sector_size   = SD_SECTOR_SIZE;
-    self->total_sectors = 0; /* unknown without CSD read */
+    /* CMD9 — read CSD to populate total_sectors / total_size_bytes */
+    uint64_t sectors = sd_read_capacity_sectors(c);
+
+    if (c->ops.set_speed) c->ops.set_speed(c->spi, SD_RUN_HZ);
+    sd_deselect_and_unlock(c);
+
+    self->sector_size      = SD_SECTOR_SIZE;
+    self->total_sectors    = sectors;
+    self->total_size_bytes = sectors * (uint64_t)SD_SECTOR_SIZE;
     c->ready = 1;
 
     return DRIVER_OK;
@@ -245,17 +312,19 @@ static int sd_init(driver_t *self) {
 static int sd_read_block(driver_t *self, uint64_t lba, uint8_t *buf) {
     sd_ctx_t *c = (sd_ctx_t *)self->ctx;
     if (!c->ready) return DRIVER_ERR_IO;
+    if (self->total_sectors > 0u && lba >= self->total_sectors) return DRIVER_ERR_IO;
 
     /* Byte-addressed SD cards use byte offset; SDHC/SDXC use block index */
     uint32_t addr = c->is_hc ? (uint32_t)lba
                               : (uint32_t)(lba * SD_SECTOR_SIZE);
 
+    bus_lock(c);
     cs_low(c);
 
     uint8_t r1 = sd_send_cmd(c, SD_CMD17, addr);
-    if (r1 != 0x00u) { cs_high(c); return DRIVER_ERR_IO; }
+    if (r1 != 0x00u) { sd_deselect_and_unlock(c); return DRIVER_ERR_IO; }
 
-    if (sd_wait_token(c) != 0) { cs_high(c); return DRIVER_ERR_IO; }
+    if (sd_wait_token(c) != 0) { sd_deselect_and_unlock(c); return DRIVER_ERR_IO; }
 
     spi_rx(c, buf, SD_SECTOR_SIZE);
 
@@ -263,22 +332,23 @@ static int sd_read_block(driver_t *self, uint64_t lba, uint8_t *buf) {
     spi_xfer(c, 0xFFu);
     spi_xfer(c, 0xFFu);
 
-    cs_high(c);
-    spi_xfer(c, 0xFFu); /* trailing clock */
+    sd_deselect_and_unlock(c);
     return DRIVER_OK;
 }
 
 static int sd_write_block(driver_t *self, uint64_t lba, const uint8_t *buf) {
     sd_ctx_t *c = (sd_ctx_t *)self->ctx;
     if (!c->ready) return DRIVER_ERR_IO;
+    if (self->total_sectors > 0u && lba >= self->total_sectors) return DRIVER_ERR_IO;
 
     uint32_t addr = c->is_hc ? (uint32_t)lba
                               : (uint32_t)(lba * SD_SECTOR_SIZE);
 
+    bus_lock(c);
     cs_low(c);
 
     uint8_t r1 = sd_send_cmd(c, SD_CMD24, addr);
-    if (r1 != 0x00u) { cs_high(c); return DRIVER_ERR_IO; }
+    if (r1 != 0x00u) { sd_deselect_and_unlock(c); return DRIVER_ERR_IO; }
 
     spi_xfer(c, 0xFFu);                     /* one idle byte before token */
     spi_xfer(c, SD_TOKEN_START_BLOCK);
@@ -288,14 +358,13 @@ static int sd_write_block(driver_t *self, uint64_t lba, const uint8_t *buf) {
 
     uint8_t resp = spi_xfer(c, 0xFFu);
     if ((resp & SD_DATA_RESP_MASK) != SD_DATA_ACCEPTED) {
-        cs_high(c); return DRIVER_ERR_IO;
+        sd_deselect_and_unlock(c); return DRIVER_ERR_IO;
     }
 
     /* Wait until card finishes programming */
-    if (sd_wait_ready(c) != 0) { cs_high(c); return DRIVER_ERR_IO; }
+    if (sd_wait_ready(c) != 0) { sd_deselect_and_unlock(c); return DRIVER_ERR_IO; }
 
-    cs_high(c);
-    spi_xfer(c, 0xFFu);
+    sd_deselect_and_unlock(c);
     return DRIVER_OK;
 }
 
@@ -308,19 +377,22 @@ static int sd_read_blocks(driver_t *self, uint64_t lba, uint8_t *buf, uint32_t c
     if (!c->ready || count == 0) return DRIVER_ERR_IO;
 
     if (count == 1) return sd_read_block(self, lba, buf);
+    if (self->total_sectors > 0u && (lba >= self->total_sectors || count > self->total_sectors - lba))
+        return DRIVER_ERR_IO;
 
     uint32_t addr = c->is_hc ? (uint32_t)lba
                               : (uint32_t)(lba * SD_SECTOR_SIZE);
 
+    bus_lock(c);
     cs_low(c);
 
     uint8_t r1 = sd_send_cmd(c, SD_CMD18, addr);
-    if (r1 != 0x00u) { cs_high(c); return DRIVER_ERR_IO; }
+    if (r1 != 0x00u) { sd_deselect_and_unlock(c); return DRIVER_ERR_IO; }
 
     for (uint32_t i = 0; i < count; i++) {
         if (sd_wait_token(c) != 0) {
             sd_send_cmd(c, SD_CMD12, 0);
-            cs_high(c);
+            sd_deselect_and_unlock(c);
             return DRIVER_ERR_IO;
         }
         spi_rx(c, buf + (i * SD_SECTOR_SIZE), SD_SECTOR_SIZE);
@@ -332,8 +404,7 @@ static int sd_read_blocks(driver_t *self, uint64_t lba, uint8_t *buf, uint32_t c
     sd_send_cmd(c, SD_CMD12, 0);
     sd_wait_ready(c);
 
-    cs_high(c);
-    spi_xfer(c, 0xFFu);
+    sd_deselect_and_unlock(c);
     return DRIVER_OK;
 }
 
@@ -342,14 +413,17 @@ static int sd_write_blocks(driver_t *self, uint64_t lba, const uint8_t *buf, uin
     if (!c->ready || count == 0) return DRIVER_ERR_IO;
 
     if (count == 1) return sd_write_block(self, lba, buf);
+    if (self->total_sectors > 0u && (lba >= self->total_sectors || count > self->total_sectors - lba))
+        return DRIVER_ERR_IO;
 
     uint32_t addr = c->is_hc ? (uint32_t)lba
                               : (uint32_t)(lba * SD_SECTOR_SIZE);
 
+    bus_lock(c);
     cs_low(c);
 
     uint8_t r1 = sd_send_cmd(c, SD_CMD25, addr);
-    if (r1 != 0x00u) { cs_high(c); return DRIVER_ERR_IO; }
+    if (r1 != 0x00u) { sd_deselect_and_unlock(c); return DRIVER_ERR_IO; }
 
     spi_xfer(c, 0xFFu); /* one idle byte before first token */
 
@@ -364,12 +438,12 @@ static int sd_write_blocks(driver_t *self, uint64_t lba, const uint8_t *buf, uin
             /* Send stop token and abort */
             spi_xfer(c, SD_TOKEN_STOP_TRAN);
             sd_wait_ready(c);
-            cs_high(c);
+            sd_deselect_and_unlock(c);
             return DRIVER_ERR_IO;
         }
         if (sd_wait_ready(c) != 0) {
             spi_xfer(c, SD_TOKEN_STOP_TRAN);
-            cs_high(c);
+            sd_deselect_and_unlock(c);
             return DRIVER_ERR_IO;
         }
     }
@@ -377,10 +451,47 @@ static int sd_write_blocks(driver_t *self, uint64_t lba, const uint8_t *buf, uin
     /* Stop multiple-block write */
     spi_xfer(c, SD_TOKEN_STOP_TRAN);
     spi_xfer(c, 0xFFu);
-    sd_wait_ready(c);
+    if (sd_wait_ready(c) != 0) {
+        sd_deselect_and_unlock(c);
+        return DRIVER_ERR_IO;
+    }
 
-    cs_high(c);
-    spi_xfer(c, 0xFFu);
+    sd_deselect_and_unlock(c);
+    return DRIVER_OK;
+}
+
+/* -----------------------------------------------------------------------
+   Sync barrier — verify card is idle and status reports no write error
+   ----------------------------------------------------------------------- */
+
+static int sd_sync(driver_t *self) {
+    sd_ctx_t *c = (sd_ctx_t *)self->ctx;
+    if (!c->ready) return DRIVER_ERR_IO;
+
+    bus_lock(c);
+    cs_low(c);
+
+    if (sd_wait_ready(c) != 0) {
+        sd_deselect_and_unlock(c);
+        return DRIVER_ERR_IO;
+    }
+
+    /* CMD13 (SEND_STATUS) returns R2 (R1 + status byte).
+       Some minimal SPI SD emulators do not implement CMD13 (return ILLEGAL_CMD);
+       if implemented, any non-zero status bit indicates a card error. */
+    uint8_t r1 = sd_send_cmd(c, SD_CMD13, 0);
+    if (r1 == 0x00u) {
+        uint8_t r2 = spi_xfer(c, 0xFFu);
+        if (r2 != 0x00u) {
+            sd_deselect_and_unlock(c);
+            return DRIVER_ERR_IO;
+        }
+    } else if ((r1 & SD_R1_ILLEGAL_CMD) == 0u) {
+        sd_deselect_and_unlock(c);
+        return DRIVER_ERR_IO;
+    }
+
+    sd_deselect_and_unlock(c);
     return DRIVER_OK;
 }
 
@@ -390,7 +501,10 @@ static int sd_write_blocks(driver_t *self, uint64_t lba, const uint8_t *buf, uin
 
 static void sd_deinit(driver_t *self) {
     sd_ctx_t *c = (sd_ctx_t *)self->ctx;
-    cs_high(c);
+    if (c->ops.cs_set) {
+        bus_lock(c);
+        sd_deselect_and_unlock(c);
+    }
     c->ready = 0;
 }
 
@@ -415,5 +529,5 @@ driver_t sd_driver = {
     .write_block  = sd_write_block,
     .read_blocks  = sd_read_blocks,
     .write_blocks = sd_write_blocks,
-    .sync         = NULL,
+    .sync         = sd_sync,
 };

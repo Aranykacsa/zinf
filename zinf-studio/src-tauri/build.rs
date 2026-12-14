@@ -13,9 +13,15 @@ fn main() {
     println!("cargo:rerun-if-changed=../../src/core/api/api.c");
     println!("cargo:rerun-if-changed=../../src/core/storage/storage.c");
     println!("cargo:rerun-if-changed=../../src/core/helper/helper.c");
+    println!("cargo:rerun-if-changed=../../src/core/async/zinf_async.c");
     println!("cargo:rerun-if-changed=../../src/config/config.c");
     println!("cargo:rerun-if-changed=../../src/drivers/linux/linux_driver.c");
     println!("cargo:rerun-if-changed=../../src/platform/platform_linux.c");
+
+    println!("cargo:rerun-if-changed=zinf_studio_helpers.c");
+    println!("cargo:rerun-if-changed=../../src/core/api/api.h");
+    println!("cargo:rerun-if-changed=../../src/core/storage/storage.h");
+    println!("cargo:rerun-if-changed=../../src/core/async/zinf_async.h");
 
     // Step 1: Regenerate config.h / config.c from zinf.yaml
     let gen_status = Command::new("python3")
@@ -42,14 +48,17 @@ fn main() {
         .file(src_root.join("core/api/api.c"))
         .file(src_root.join("core/storage/storage.c"))
         .file(src_root.join("core/helper/helper.c"))
+        .file(src_root.join("core/async/zinf_async.c"))
         .file(src_root.join("config/config.c"))
         .file(src_root.join("drivers/linux/linux_driver.c"))
         .file(src_root.join("platform/platform_linux.c"))
         .file("zinf_studio_helpers.c")
         // Include paths
+        .include(src_root.join("include"))
         .include(src_root.join("core/api"))
         .include(src_root.join("core/storage"))
         .include(src_root.join("core/helper"))
+        .include(src_root.join("core/async"))
         .include(src_root.join("config"))
         .include(src_root.join("drivers/linux"))
         .include(src_root.join("platform"))

@@ -27,12 +27,21 @@
 
   // --- Types ---
   interface DeviceInfo { path: string; version: number }
-  interface SectorRow  { sector: number; index: number; values: number[] }
-  interface ScrubResult { checked: number; healthy: number; repaired: number; unrecoverable: number }
+  interface SectorRow  {
+    seq: number;
+    sector: number;
+    index: number;
+    boot_session: number | null;
+    record_type: string;
+    time_base: string;
+    timestamp: string;
+    values: string[];
+  }
+  interface ScrubResult { checked: number; healthy: number; repaired: number; unrecoverable: number; repair_failed: number }
   interface ExtractProgress { current: number; total: number }
 
   interface YamlField { name: string; type: string }
-  interface YamlDataType { name: string; fields: YamlField[] }
+  interface YamlDataType { name: string; id?: number; fields: YamlField[] }
   interface ZinfYamlConfig {
     sector_size: number;
     mirror_count: number;
@@ -56,11 +65,14 @@
   let previewMode = $state(false);
   let previewFilename = $state("");
   let columnNamesFromCsv: string[] = $state([]);
+  let extractedColumns: string[] = $state([]);
+  let exportLayout: "combined" | "per_type" = $state("combined");
 
   let settingsTab: "visual" | "yaml" = $state("visual");
   let yamlText   = $state("");
   let yamlSaving = $state(false);
   let yamlSaveMsg = $state("");
+  let exportNotice = $state("");
   let extractError = $state("");
 
   let config: ZinfYamlConfig = $state({
@@ -78,7 +90,22 @@
   });
 
   // Derived columns for the explorer table
-  let columnNames = $derived(previewMode ? columnNamesFromCsv : (config.data_types[0]?.fields.map(f => f.name) ?? []));
+  let columnNames = $derived(
+    previewMode
+      ? columnNamesFromCsv
+      : (extractedColumns.length > 0 ? extractedColumns : (config.data_types[0]?.fields.map(f => f.name) ?? []))
+  );
+
+  function formatRowTimestamp(row: SectorRow): string {
+    if (!row.timestamp) return "";
+    if (row.time_base === "boot_ms") {
+      return row.boot_session != null ? `S${row.boot_session} +${row.timestamp} ms` : `+${row.timestamp} ms`;
+    }
+    if (row.time_base === "boot_us") {
+      return row.boot_session != null ? `S${row.boot_session} +${row.timestamp} us` : `+${row.timestamp} us`;
+    }
+    return row.timestamp;
+  }
 
   // SDK Generator state
   let sensorName    = $state("my_sensor");
@@ -155,7 +182,7 @@
     selectedDevice = d;
     previewMode = false;
     previewFilename = "";
-    tableRows = []; scrubResult = null; extractProgress = null;
+    exportNotice = ""; tableRows = []; scrubResult = null; extractProgress = null;
   }
 
   async function openLocalCsv() {
@@ -170,6 +197,7 @@
         previewMode = true;
         previewFilename = typeof path === 'string' ? path.split('/').pop() ?? "unnamed.csv" : "unnamed.csv";
         columnNamesFromCsv = headers;
+        exportNotice = "";
         tableRows = rows;
       } catch (e) {
         extractError = String(e);
@@ -179,17 +207,37 @@
 
   async function extractData() {
     if (!selectedDevice) return;
-    extracting = true; extractProgress = null; tableRows = []; scrubResult = null; extractError = "";
+    exportNotice = ""; extracting = true; extractProgress = null; tableRows = []; scrubResult = null; extractError = "";
     const csvPath = await save({
       title: "Save CSV", defaultPath: "zinf_data.csv",
       filters: [{ name: "CSV", extensions: ["csv"] }],
     }).catch(() => "");
     try {
-      tableRows = await invoke<SectorRow[]>("extract_data", {
+      const result = await invoke<{
+        rows: SectorRow[],
+        columns: string[],
+        output_files: string[],
+        format_version: number,
+        legacy: boolean,
+        gaps: [number, number][]
+      }>("extract_data", {
         devicePath: selectedDevice.path,
         outputCsv: csvPath ?? "",
         yamlText,
+        layout: exportLayout,
       });
+      extractedColumns = result.columns;
+      tableRows = result.rows;
+      const notices = [];
+      if (exportLayout === "per_type" && result.output_files.length) {
+        notices.push("Per-type CSV files written: " + result.output_files.map(p => p.split("/").pop()).join(", ") + ".");
+      }
+      if (result.gaps.length) {
+        const ranges = result.gaps.map(([start, end]) => start === end ? start : start + "–" + end);
+        notices.push("Partial export. Skipped logical sectors: " + ranges.join(", ") + ".");
+      }
+      if (result.legacy) notices.push("Legacy data: batch boundaries and zero-valued records cannot be distinguished reliably from padding.");
+      exportNotice = notices.join(" ");
     } catch (e) {
       extractError = String(e);
       console.error(e);
@@ -285,7 +333,7 @@
   </div>
 
   <div class="w-40 flex justify-end">
-    <div class="text-[9px] font-bold text-muted-foreground bg-muted px-2 py-1 rounded border border-border">v4.0.0-PROTOTYPE</div>
+    <div class="text-[9px] font-bold text-muted-foreground bg-muted px-2 py-1 rounded border border-border">v5.0.0</div>
   </div>
 </header>
 
@@ -372,6 +420,7 @@
       </div>
     {:else}
       <div class="flex-1 overflow-auto">
+        {#if exportNotice}<p role="status" class="p-4">{exportNotice}</p>{/if}
         {#if extracting}
           <div class="flex flex-col items-center justify-center h-full gap-8">
             <div class="relative">
@@ -394,8 +443,11 @@
             <table class="w-full border-collapse">
               <thead>
                 <tr class="text-left text-[10px] font-black text-primary uppercase tracking-widest bg-secondary/60 sticky top-0 z-10">
+                  <th class="px-4 py-4 border-b-2 border-primary/20">Seq</th>
+                  <th class="px-4 py-4 border-b-2 border-primary/20">Session</th>
+                  <th class="px-4 py-4 border-b-2 border-primary/20">Type</th>
+                  <th class="px-4 py-4 border-b-2 border-primary/20">Timestamp</th>
                   <th class="px-4 py-4 border-b-2 border-primary/20">Sector</th>
-                  <th class="px-4 py-4 border-b-2 border-primary/20">Index</th>
                   {#each columnNames as col}
                     <th class="px-4 py-4 border-b-2 border-primary/20">{col}</th>
                   {/each}
@@ -404,10 +456,13 @@
               <tbody class="text-[11px] font-medium font-mono text-foreground/80">
                 {#each tableRows as row, i}
                   <tr class="group hover:bg-background transition-colors border-b border-border/40 {i%2===0?'bg-muted/30':'bg-transparent'}">
-                    <td class="px-4 py-2 font-black text-muted-foreground/60">{row.sector}</td>
-                    <td class="px-4 py-2 text-muted-foreground/40 italic">{row.index}</td>
+                    <td class="px-4 py-2 font-black text-muted-foreground/70">{row.seq}</td>
+                    <td class="px-4 py-2 text-muted-foreground/60">{row.boot_session != null ? `S${row.boot_session}` : ""}</td>
+                    <td class="px-4 py-2 font-bold text-foreground/70">{row.record_type}</td>
+                    <td class="px-4 py-2 text-muted-foreground/70">{formatRowTimestamp(row)}</td>
+                    <td class="px-4 py-2 text-muted-foreground/40 italic">{row.sector}:{row.index}</td>
                     {#each row.values as v}
-                      <td class="px-4 py-2 font-bold text-primary">{v.toFixed(4)}</td>
+                      <td class="px-4 py-2 font-bold text-primary">{v}</td>
                     {/each}
                   </tr>
                 {/each}
@@ -456,12 +511,21 @@
             </div>
             <div class="flex items-center gap-2 text-destructive">
               <AlertCircle size={14} />
-              <span>{scrubResult.unrecoverable} <span class="opacity-50">FAILED</span></span>
+              <span>{scrubResult.unrecoverable} <span class="opacity-50">UNRECOVERABLE</span></span>
+              <span>{scrubResult.repair_failed} <span class="opacity-50">REPAIR FAILED</span></span>
             </div>
           </div>
         {/if}
 
-        <div class="ml-auto flex gap-4">
+        <div class="ml-auto flex items-center gap-3">
+          <select
+            aria-label="CSV export layout"
+            bind:value={exportLayout}
+            disabled={extracting || previewMode}
+            class="px-3 py-1.5 rounded-xl border-2 border-border bg-background text-[10px] font-black uppercase tracking-wider focus:border-primary outline-none disabled:opacity-30">
+            <option value="combined">Combined CSV</option>
+            <option value="per_type">Per-Type CSVs</option>
+          </select>
           <button 
             onclick={verifyIntegrity}
             disabled={scrubbing || extracting || previewMode}
@@ -498,7 +562,7 @@
             "px-6 py-2 text-[10px] font-black uppercase tracking-widest transition-all rounded-xl",
             settingsTab === "yaml" ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:bg-muted"
           )}>
-          Raw YAML (v4)
+          Raw YAML (v5)
         </button>
       </div>
       

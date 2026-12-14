@@ -1,0 +1,15 @@
+using "platforms/boards/stm32f4_discovery.repl"
+
+// Shared SPI1 bus: PA4 selects SDCard (slot 0), PC4 selects companion SPI sensor (slot 1)
+spi_mux: SPI.SPIMultiplexer @ spi1
+    init:
+        SetActiveLow 0
+        SetActiveLow 1
+
+sensor: Mocks.DummySPISlave @ spi_mux 0x1
+
+gpioPortA:
+    4 -> spi_mux@0
+
+gpioPortC:
+    4 -> spi_mux@1

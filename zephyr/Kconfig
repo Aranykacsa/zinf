@@ -1,0 +1,50 @@
+menuconfig ZINF
+	bool "ZINF RAID-mirrored durable sector logger"
+	help
+	  Enable the ZINF portable C11 storage core, Format v5 alternating
+	  checkpoints, and fixed-workspace asynchronous logger.
+
+if ZINF
+
+config ZINF_YAML_PATH
+	string "Optional path to project zinf.yaml for codegen"
+	default ""
+	help
+	  If non-empty, ZINF runs tools/zinf_gen.py during CMake configure/build
+	  to generate project-specific config.h and config.c into the build tree.
+
+config ZINF_SD_SPI
+	bool "ZINF SPI SD card backend (supports shared SPI bus)"
+	default y
+	depends on SPI && GPIO
+	help
+	  Enable the Zephyr SPI-mode SD card driver with optional shared SPI
+	  bus locking so sensors and SD card can coexist on one SPI controller.
+
+config ZINF_ASYNC_WORKER
+	bool "ZINF multi-threaded Zephyr background worker"
+	default y
+	depends on MULTITHREADING
+	help
+	  Provide zinf_zephyr_logger_t which runs a dedicated worker thread to
+	  drain batches submitted from multiple threads or ISRs.
+
+if ZINF_ASYNC_WORKER
+
+config ZINF_WORKER_STACK_SIZE
+	int "ZINF async worker thread stack size (bytes)"
+	default 2048
+	range 1024 16384
+	help
+	  Stack budget allocated by the application/Kconfig for the ZINF
+	  background commit worker thread.
+
+config ZINF_WORKER_PRIORITY
+	int "ZINF async worker thread priority"
+	default 7
+	help
+	  Preemptive thread priority for the ZINF commit worker.
+
+endif # ZINF_ASYNC_WORKER
+
+endif # ZINF

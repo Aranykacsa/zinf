@@ -186,7 +186,7 @@ static void test_metadata_versioning(void) {
     TEST_END("storage_metadata_versioning");
 }
 
-/* T1: log full — writing MSG_LOG_TOTAL_CAP+1 bytes must return STORAGE_ERR_LOG_FULL */
+/* T1: log full — writing zinf_msg_log_capacity+1 bytes must return STORAGE_ERR_LOG_FULL */
 static void test_msg_log_full(void) {
     TEST_BEGIN("storage_msg_log_full");
 
@@ -194,10 +194,13 @@ static void test_msg_log_full(void) {
     ASSERT_EQ(linux_driver.init(&linux_driver), DRIVER_OK);
     ASSERT_EQ(init_log_sector(&g_test_ctx), STORAGE_OK);
 
+    uint16_t cap = zinf_msg_log_capacity(&g_test_ctx);
+    ASSERT_NE(cap, 0u);
+
     uint8_t b = 0xAAu;
     uint8_t rc = STORAGE_OK;
     /* Fill the entire log */
-    for (uint32_t i = 0; i < (uint32_t)MSG_LOG_TOTAL_CAP; i++) {
+    for (uint32_t i = 0; i < (uint32_t)cap; i++) {
         rc = save_msg(&g_test_ctx, &b);
         ASSERT_EQ(rc, STORAGE_OK);
     }
@@ -267,36 +270,81 @@ static void test_param_validation(void) {
     TEST_END("storage_param_validation");
 }
 
-/* T4: message log sector boundary — bytes 0..478 land in sector 0,
-   bytes 479..990 land in sector 1; verify both sides are written */
+/* T4: Format v5 dedicated message log sector boundary (metadata_sectors = 4):
+   bytes 0..511 land in sector 2, byte 512 crosses into sector 3 at offset 0. */
 static void test_msg_log_sector_boundary(void) {
     TEST_BEGIN("storage_msg_log_sector_boundary");
 
     ASSERT_EQ(storage_setup(), 0);
+    g_test_ctx.metadata_sectors = 4u;
+    g_test_ctx.mirror_offset    = (TEST_IMG_SECTS - 4u) / 2u;
+    g_test_ctx.raid_offset      = g_test_ctx.mirror_offset;
     ASSERT_EQ(linux_driver.init(&linux_driver), DRIVER_OK);
     ASSERT_EQ(init_log_sector(&g_test_ctx), STORAGE_OK);
 
-    /* Write exactly MSG_LOG_CAP_S0 bytes (fills sector 0 payload) */
-    for (uint32_t i = 0; i < (uint32_t)MSG_LOG_CAP_S0; i++) {
+    /* Fill dedicated message-log sector 0 (log_sector + 2) */
+    for (uint32_t i = 0; i < (uint32_t)SECTOR_SIZE; i++) {
         uint8_t b = (uint8_t)(i & 0xFFu);
         ASSERT_EQ(save_msg(&g_test_ctx, &b), STORAGE_OK);
     }
 
-    /* The next byte crosses into sector 1 */
+    /* The next byte crosses into dedicated message-log sector 1 (log_sector + 3) */
     uint8_t cross = 0xCCu;
     ASSERT_EQ(save_msg(&g_test_ctx, &cross), STORAGE_OK);
 
-    /* Verify the byte landed in sector 1 at offset 0 */
-    uint8_t sec1[SECTOR_SIZE];
-    ASSERT_EQ(read_sector(&g_test_ctx, g_test_ctx.log_sector + 1u, sec1), DRIVER_OK);
-    ASSERT_EQ(sec1[0], 0xCCu);
+    uint8_t sec3[SECTOR_SIZE];
+    ASSERT_EQ(read_sector(&g_test_ctx, g_test_ctx.log_sector + 3u, sec3), DRIVER_OK);
+    ASSERT_EQ(sec3[0], 0xCCu);
 
     storage_teardown();
     TEST_END("storage_msg_log_sector_boundary");
 }
 
+/* Independent serializer emitted by the configuration generator. */
+extern size_t sensor_t_to_wire(uint8_t *out, const sensor_t *sample);
+
+static void test_counted_sensor_batches(void) {
+    ASSERT_EQ(storage_setup(), 0);
+    ASSERT_EQ(linux_driver.init(&linux_driver), DRIVER_OK);
+    ASSERT_EQ(init_log_sector(&g_test_ctx), STORAGE_OK);
+    sensor_t samples[190];
+    uint64_t sector = 2;
+    const size_t batches[] = {63, 64, 190, 1};
+    for (size_t batch = 0; batch < sizeof(batches) / sizeof(batches[0]); batch++) {
+        size_t length = batches[batch];
+        for (size_t i = 0; i < length; i++) {
+            samples[i].temp = (float)(i + 1);
+            samples[i].humidity = (float)batch;
+        }
+        samples[length - 1] = (sensor_t){0};
+        ASSERT_EQ(raid_sensor_values(&g_test_ctx, samples, length), STORAGE_OK);
+        for (size_t i = 0; i < length; i += 63) {
+            uint8_t payload[PAYLOAD_SIZE], header = 0;
+            ASSERT_EQ(raid_read_with_header(&g_test_ctx, sector, payload, &header), STORAGE_OK);
+            sector++;
+            ASSERT_EQ(header, 0x81u);
+            size_t count = length - i < 63 ? length - i : 63;
+            ASSERT_EQ(payload[PAYLOAD_SIZE - 2], count);
+            ASSERT_EQ(payload[PAYLOAD_SIZE - 1], 0);
+            for (size_t j = 0; j < count; j++) {
+                uint8_t expected[8];
+                sensor_t_to_wire(expected, &samples[i + j]);
+                ASSERT_EQ(memcmp(payload + 8 * j, expected, sizeof(expected)), 0);
+            }
+        }
+    }
+    uint64_t last = 0;
+    ASSERT_EQ(zinf_mark_bad_sector(&g_test_ctx, sector + 1), STORAGE_OK);
+    ASSERT_EQ(zinf_mark_bad_sector(&g_test_ctx, sector + 1 + g_test_ctx.mirror_offset), STORAGE_OK);
+    ASSERT_EQ(raid_sensor_values(&g_test_ctx, samples, 190), STORAGE_ERR_DRIVER);
+    ASSERT_EQ(get_last_sector(&g_test_ctx, &last), STORAGE_OK);
+    ASSERT_EQ(last, sector - 1);
+    storage_teardown();
+}
+
 void run_storage_tests(void) {
     printf("\n--- Storage tests ---\n");
+    test_counted_sensor_batches();
     test_init_and_write();
     test_write_read_roundtrip();
     test_msg_log_write();

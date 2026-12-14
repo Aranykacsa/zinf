@@ -1,0 +1,21 @@
+# Shared multi-type schema for embedded integration examples and Renode acceptance tests.
+zinf:
+  sector_size: 512
+  mirror_count: 3
+  header_size: 1
+  metadata_sectors: 4
+  max_bad_sectors: 64
+
+  data_types:
+    - name: env_t
+      id: 1
+      fields:
+        - { name: temp,     type: float }
+        - { name: humidity, type: float }
+    - name: imu_t
+      id: 2
+      fields:
+        - { name: ax,     type: int16_t }
+        - { name: ay,     type: int16_t }
+        - { name: az,     type: int16_t }
+        - { name: status, type: uint16_t }

@@ -4,26 +4,32 @@ SRCDIR = ../src
 CFLAGS = -Wall -Wextra -Wpedantic -Wshadow -Wundef \
          -std=c11 -O2 -g \
          -I. \
+         -I$(SRCDIR)/include \
          -I$(SRCDIR)/config \
          -I$(SRCDIR)/core \
          -I$(SRCDIR)/core/api \
          -I$(SRCDIR)/core/storage \
          -I$(SRCDIR)/core/helper \
+         -I$(SRCDIR)/core/async \
          -I$(SRCDIR)/platform \
          -I$(SRCDIR)/drivers \
          -I$(SRCDIR)/drivers/linux \
-         -I$(SRCDIR)/drivers/mock
+         -I$(SRCDIR)/drivers/mock \
+         -I$(SRCDIR)/drivers/sd
 
 SRC = runner.c \
       test_crc.c \
       test_storage.c \
       test_fault.c \
+      test_durable_async.c \
       $(SRCDIR)/config/config.c \
       $(SRCDIR)/core/api/api.c \
       $(SRCDIR)/core/storage/storage.c \
       $(SRCDIR)/core/helper/helper.c \
+      $(SRCDIR)/core/async/zinf_async.c \
       $(SRCDIR)/drivers/linux/linux_driver.c \
       $(SRCDIR)/drivers/mock/ram_driver.c \
+      $(SRCDIR)/drivers/sd/sd_driver.c \
       $(SRCDIR)/platform/platform_linux.c
 
 OUT = run_tests
@@ -67,8 +73,8 @@ ADV_OUT = run_advanced
 
 all: $(OUT)
 
-$(OUT):
-	$(CC) $(CFLAGS) $(SRC) -o $(OUT)
+$(OUT): $(SRC) framework.h $(wildcard $(SRCDIR)/config/*.h $(SRCDIR)/include/*.h $(SRCDIR)/core/*/*.h $(SRCDIR)/drivers/*/*.h)
+	$(CC) $(CFLAGS) $(SRC) -o $(OUT) -lpthread
 
 run: $(OUT)
 	./$(OUT)
