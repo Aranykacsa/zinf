@@ -36,7 +36,10 @@ Offset     Size      Field
 ------     ----      -----
 0          4         Magic bytes: 'Z','I','N','F' (0x5A 0x49 0x4E 0x46)
 4          2         Format version: 5 (uint16 LE)
-6          2         Flags (uint16 LE; bit 0 = ZINF_CKPT_FLAG_MSG_INLINE)
+6          2         Flags (uint16 LE):
+                       bit 0 = ZINF_CKPT_FLAG_MSG_INLINE   (0x0001)
+                       bit 1 = ZINF_CKPT_FLAG_RING_MODE    (0x0002)
+                       bit 2 = ZINF_CKPT_FLAG_RING_WRAPPED (0x0004)
 8          8         generation       — monotonic commit counter >= 1 (uint64 LE)
 16         8         last_sector      — last committed logical LBA (uint64 LE)
 24         4         boot_session     — session counter incremented on write open (uint32 LE)
@@ -46,7 +49,8 @@ Offset     Size      Field
 48         1         mirror_count     — RAID mirror count (1..MAX_MIRRORS)
 49         1         metadata_sectors — total reserved metadata sectors (>= 2, default 4)
 50         2         msg_write_pos    — committed message-log byte length (uint16 LE)
-52         12        Reserved (zero-filled)
+52         4         ring_wraps       — monotonic circular wrap count (uint32 LE; 0 in linear mode)
+56         8         tail_sector      — oldest valid committed logical LBA when wrapped (uint64 LE; 0 otherwise)
 64         S - 68    Inline message log when metadata_sectors == 2 (444 bytes for S=512);
                      zero-filled when metadata_sectors >= 3
 S - 4      4         CRC32 over bytes [0 .. S-5] (uint32 LE)
@@ -64,6 +68,18 @@ S - 4      4         CRC32 over bytes [0 .. S-5] (uint32 LE)
 | `ZINF_CKPT_HDR_SIZE` | `64` | Fixed header bytes before inline message log |
 | `ZINF_CKPT_INLINE_MSG_CAP` | `444` | Inline message-log capacity when `metadata_sectors == 2` |
 | `ZINF_CKPT_FLAG_MSG_INLINE` | `0x0001` | Set when message log is stored inline inside checkpoints |
+| `ZINF_CKPT_FLAG_RING_MODE` | `0x0002` | Set when volume was formatted for circular overwrite (`zinf_format_ring`) |
+| `ZINF_CKPT_FLAG_RING_WRAPPED` | `0x0004` | Set once the circular cursor has wrapped and `tail_sector` is active |
+
+### Optional Circular / Ring Overwrite Mode (Retire-Before-Overwrite)
+
+A Format v5 volume formatted with `zinf_format_ring()` (or `zinf format <dev> --ring`) sets `ZINF_CKPT_FLAG_RING_MODE` in the checkpoint header while remaining 100% backward-compatible with existing linear Format v5 volumes (which leave bytes `52..63` zero).
+
+When a new batch would overwrite previously committed oldest sectors:
+1. **Barrier 0 (Retire checkpoint):** ZINF first publishes an alternating checkpoint advancing `tail_sector` past the soon-to-be-overwritten LBAs (setting `ZINF_CKPT_FLAG_RING_WRAPPED`) and calls `driver->sync()`.
+2. Only after the retired LBAs are durably outside the active `[tail_sector .. last_sector]` committed range does ZINF overwrite their mirrored data sectors, execute Barrier 1 (`sync`), publish the commit checkpoint (`last_sector`, `next_seq`, `ring_wraps`, `tail_sector`), and execute Barrier 2 (`sync`).
+
+Because no live committed sector is ever modified in place, a power loss at **any** point during wraparound leaves the active checkpoint's committed sector sequence 100% intact and readable in strict chronological order (`[tail_sector .. ring_end]`, then `[metadata_sectors .. last_sector]`).
 
 ### Durable Commit Protocol & Power-Loss Recovery
 

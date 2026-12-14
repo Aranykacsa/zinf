@@ -52,6 +52,7 @@ For every entry `<name>` in `data_types`, `zinf_gen.py` generates:
 - `ZINF_TYPE_<NAME>_WIRE_SIZE` — packed little-endian byte size (validated against `ZINF_TYPED_MAX_WIRE_SIZE`)
 - `typedef struct <name> { ... } <name>;`
 - `size_t <name>_to_wire(uint8_t *out, const <name> *s);`
+- `bool <name>_from_wire(const uint8_t *in, size_t in_len, <name> *out);`
 
 ---
 
@@ -112,6 +113,9 @@ typedef struct zinf_ctx_t {
     uint64_t         next_seq;         /* next global record sequence number     */
     uint32_t         boot_session;     /* current write boot session ID          */
     uint16_t         msg_write_pos;    /* committed message log byte length      */
+    uint16_t         ckpt_flags;       /* active Format v5 checkpoint flags      */
+    uint32_t         ring_wraps;       /* circular overwrite wrap counter        */
+    uint64_t         tail_sector;      /* oldest valid LBA when ring wrapped     */
 } zinf_ctx_t;
 ```
 
@@ -138,6 +142,7 @@ Call `zinf_ctx_init_defaults(ctx)` after setting `ctx->driver` (or call `setup_s
 | `STORAGE_ERR_CLOSED` | `10` | Async logger is closing or closed |
 | `STORAGE_ERR_NOT_OPEN` | `11` | Context has not been opened (`zinf_open`) or formatted (`zinf_format`) |
 | `STORAGE_ERR_UNSUPPORTED_VERSION` | `12` | Recognizable ZINF header with legacy/unsupported version (e.g. v4 on embedded `zinf_open`); medium untouched |
+| `STORAGE_ERR_EOF` | `13` | Embedded readback cursor (`zinf_reader_next` / `zinf_reader_seek_seq`) reached end of committed records |
 
 ### Driver Return Codes (`driver.h`)
 

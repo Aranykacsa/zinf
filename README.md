@@ -3,13 +3,13 @@
 ZINF (Zinf Is Not FAT) is a lightweight, RAID-mirrored, power-loss-durable data logging library for bare-metal microcontrollers, Zephyr RTOS, and Linux systems.
 
 ## Key Features
-- **Format v5 Power-Loss Durability:** Alternating CRC32-protected checkpoint sectors (`Slot A` ↔ `Slot B`) with two-barrier write-ahead commits (`sync` data → write checkpoint → `sync` checkpoint).
-- **Non-Destructive Open & Explicit Format:** `zinf_open()` never writes to media; non-ZINF, corrupted, and legacy Format v4 cards remain bit-for-bit untouched. Creating a log requires an explicit `zinf_format()`.
-- **Fixed-Workspace Async Logger:** Zero `malloc`, bounded ISR-safe `zinf_submit()`, separate RAM acceptance vs. durable completion, flush boundary isolation, bare-metal single-step `zinf_process()`, and a multi-threaded Zephyr worker.
-- **Mixed Record Types & Optional Timestamps:** Single external `zinf.yaml` schema supporting multiple typed structs, UTC or boot-relative timestamps in milliseconds or microseconds, and boot-session tracking across restarts.
-- **RAID-1 Mirroring & CRC32 Integrity:** Configurable mirror count (default 3) with per-sector CRC32, majority voting, and explicit `zinf_scrub()` repair.
+- **Format v5 Power-Loss Durability & Optional Ring Mode:** Alternating CRC32-protected checkpoint sectors (`Slot A` ↔ `Slot B`) with two-barrier write-ahead commits (`sync` data → write checkpoint → `sync` checkpoint), plus backward-compatible circular overwrite mode (`zinf_format_ring()`) with retire-before-overwrite crash safety.
+- **Non-Destructive Open, Explicit Format & Card Hot-Swap:** `zinf_open()` never writes to media; non-ZINF, corrupted, and legacy Format v4 cards remain bit-for-bit untouched. Creating a log requires `zinf_format()` / `zinf_format_ring()`. Clean removable-media lifecycle via `zinf_close_ctx()`, `zinf_remount()`, `zinf_logger_reopen()`, and `zinf_media_poll()`.
+- **Fixed-Workspace Async Logger & Embedded Readback:** Zero `malloc`, bounded ISR-safe `zinf_submit()`, separate RAM acceptance vs. durable completion, flush boundary isolation, bare-metal single-step `zinf_process()`, multi-threaded Zephyr worker, and zero-heap `zinf_reader_*` cursor (with `zinf_reader_seek_seq()`) for MCU telemetry offload over BLE/LoRa/UART.
+- **Mixed Record Types & Optional Timestamps:** Single external `zinf.yaml` schema supporting multiple typed structs (with generated UB-free `<type>_to_wire()` and `<type>_from_wire()`), UTC or boot-relative timestamps in milliseconds or microseconds, and boot-session tracking across restarts.
+- **RAID-1 Mirroring & CRC32 Integrity:** Configurable mirror count (default 3) with per-sector CRC32, majority voting, and explicit `zinf_scrub()` / `zinf_scrub_volume()` repair.
 - **One-Line Integration & Shared-SPI Drivers:** `add_subdirectory(zinf)` (CMake), `include zinf/zinf.mk` (Make), and `ZEPHYR_EXTRA_MODULES` (Zephyr RTOS), with pin-configurable shared-SPI drivers for **STM32F4**, **RP2350**, **Raspberry Pi 4** (`spidev` + GPIO CS), **Zephyr SPI**, plus a hardened Linux block driver (loopback, RPi4 `mmcblk`, SATA/NVMe SSDs with 4Kn alignment & `fsync`).
-- **ZINF Studio:** Desktop GUI for read-only Format v5 & legacy v4 data extraction (**Combined** and **Per-Type** CSV layouts), YAML schema editing, and SDK generation.
+- **Shared Rust Core, Headless CLI & ZINF Studio:** Shared `crates/zinf-core` decoder powering both the headless `zinf-export` CLI and the **ZINF Studio** desktop GUI (Tauri 2 + Svelte 5 + TailwindCSS + shadcn-svelte), featuring interactive time-series charts with boot-session & gap markers and **CSV**, **JSONL**, and **Apache Parquet** exports in both **Combined** and **Per-Type** layouts.
 
 ---
 
@@ -117,16 +117,25 @@ APPIMAGE_EXTRACT_AND_RUN=1 make install-studio
 
 ---
 
-## 3. Linux CLI & Testing
+## 3. Linux CLI, Headless Exporter & Testing
 
 ```bash
 # Build Linux CLI & probe
 make -C src all probe
+./src/zinf format /dev/sdX [--ring]
+./src/zinf info /dev/sdX
+./src/zinf scrub /dev/sdX
 
-# Run host C test suite (2,420 assertions: CRC, Format v5, power-loss matrix, async, pthread, SPI mock)
+# Build & run headless Rust inspector / CSV+JSONL+Parquet exporter (zero GUI deps)
+cargo build --release --manifest-path crates/Cargo.toml -p zinf-export
+./crates/target/release/zinf-export info /dev/sdX
+./crates/target/release/zinf-export export /dev/sdX --schema zinf.yaml --format parquet --layout combined --out dump.parquet
+
+# Run host C test suite (2,867 assertions: CRC, Format v5, ring retire-before-overwrite, readback, hot-swap, async, pthread)
 make -C tests clean all run
 
-# Run Studio Rust integration tests (dual CSV layouts, mixed types, timestamps, sessions, legacy v4)
+# Run shared Rust crate & Studio Rust integration tests (CSV, JSONL, Parquet, ring-wrapped, mixed types, legacy v4)
+cargo test --manifest-path crates/Cargo.toml --workspace
 cd zinf-studio/src-tauri && cargo test --lib
 
 # Run Renode bare-metal -> Zephyr -> Studio + 3-stage power-loss acceptance suite
@@ -143,18 +152,21 @@ zinf/
 ├── zinf.mk             # One-line GNU Make integration (include zinf/zinf.mk)
 ├── zephyr/             # Zephyr RTOS module (Kconfig, CMakeLists.txt, zinf_zephyr.{h,c})
 ├── examples/           # Bare-metal Make/CMake, Linux block, and Zephyr RTOS examples
+├── crates/
+│   ├── zinf-core/      # Shared Rust decoder, volume inspector, scrubber & CSV/JSONL/Parquet exporter
+│   └── zinf-export/    # Headless CLI binary (scan, info, scrub, export)
 ├── src/
 │   ├── include/zinf.h  # Umbrella public header
 │   ├── core/
-│   │   ├── api/        # Lifecycle (format/open), sync writes/reads, scrub/recover
-│   │   ├── async/      # Fixed-workspace ISR/RTOS asynchronous durable logger
-│   │   ├── storage/    # Format v5 alternating checkpoints, 0x82 framing, RAID engine
+│   │   ├── api/        # Lifecycle (format/open/remount), sync writes, readback cursor, scrub
+│   │   ├── async/      # Fixed-workspace ISR/RTOS async logger & card hot-swap monitor
+│   │   ├── storage/    # Format v5 alternating checkpoints, ring planner, 0x82 framing, RAID engine
 │   │   └── helper/     # CRC32 & driver_t interface
 │   ├── drivers/        # SD SPI core, targets (STM32F4/RP2350/RPi4), Linux 4Kn, RAM mock
 │   └── config/         # Generated config.h / config.c (from zinf.yaml)
-├── zinf-studio/        # Tauri 2 + Svelte 5 desktop application
-├── tools/              # udev rules, zinf_gen.py, zinf-probe
-├── tests/              # Unit, durability, power-loss, async, pthread & Renode E2E tests
+├── zinf-studio/        # Tauri 2 + Svelte 5 + TailwindCSS + shadcn-svelte desktop application
+├── tools/              # udev rules, zinf_gen.py, zinf-probe, libblkid-zinf
+├── tests/              # Unit, durability, power-loss, ring, readback, hot-swap & Renode E2E tests
 └── docs/               # Technical documentation & backlog
 ```
 

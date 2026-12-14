@@ -43,18 +43,22 @@ Initializes `ctx->driver`, populates defaults via `zinf_ctx_init_defaults(ctx)`,
 
 ---
 
-### `zinf_format`
+### `zinf_format`, `zinf_format_ring`, `zinf_format_ex`
 
 ```c
 uint8_t zinf_format(zinf_ctx_t *ctx);
+uint8_t zinf_format_ring(zinf_ctx_t *ctx);
+uint8_t zinf_format_ex(zinf_ctx_t *ctx, uint16_t format_flags);
 ```
 
-Explicitly formats the storage medium as a **Format v5** volume. Clears metadata sectors `[log_sector .. log_sector + metadata_sectors - 1]`, writes the initial CRC32-protected checkpoint (`generation = 1`, `boot_session = 1`, `next_seq = 0`, `last_sector = log_sector + metadata_sectors - 1`) to Slot A (`log_sector + 0`), and calls `driver->sync()`.
+Explicitly formats the storage medium as a **Format v5** volume. Clears metadata sectors `[log_sector .. log_sector + metadata_sectors - 1]`, writes the initial CRC32-protected checkpoint (`generation = 1`, `boot_session = 0`, `next_seq = 0`, `last_sector = log_sector + metadata_sectors - 1`) to Slot A (`log_sector + 0`), and calls `driver->sync()`.
 
+- `zinf_format(ctx)` formats in **linear mode** (`ZINF_FMT_LINEAR`, stops at `STORAGE_ERR_FULL`).
+- `zinf_format_ring(ctx)` formats in **circular/ring overwrite mode** (`ZINF_FMT_RING = ZINF_CKPT_FLAG_RING_MODE`), using retire-before-overwrite Barrier-0 checkpoints so power cuts during wraparound never corrupt live committed sectors. Requires usable ring capacity `>= 2` logical sectors.
 - **Ownership & lifetime:** Mutates `ctx` runtime state and overwrites metadata sectors on the medium.
 - **Calling context:** Initialization / thread / main loop (not ISR).
 - **Blocking:** Performs metadata sector writes and `driver->sync()`.
-- **Errors:** `STORAGE_OK`, `STORAGE_ERR_PARAM`, `STORAGE_ERR_DRIVER`.
+- **Errors:** `STORAGE_OK`, `STORAGE_ERR_PARAM`, `STORAGE_ERR_FULL`, `STORAGE_ERR_DRIVER`.
 
 ---
 
@@ -93,6 +97,18 @@ Non-destructively opens either a **Format v5** or **legacy Format v4** volume fo
 
 ---
 
+### `zinf_close_ctx` & `zinf_remount`
+
+```c
+uint8_t zinf_close_ctx(zinf_ctx_t *ctx);
+uint8_t zinf_remount(zinf_ctx_t *ctx, bool auto_format_if_blank, uint16_t format_flags);
+```
+
+- `zinf_close_ctx()` synchronizes if open, invokes `driver->deinit()`, clears `is_open` and `bad_sector_count`, preparing for clean removable-media removal.
+- `zinf_remount()` closes/deinitializes if open, re-runs `driver->init()`, and calls `zinf_open()`. If `auto_format_if_blank` is `true` and `zinf_open()` returns `STORAGE_ERR_INVALID_FORMAT` (blank non-ZINF media), it formats the medium with `format_flags` (`ZINF_FMT_LINEAR` or `ZINF_FMT_RING`). It **never** reformats `STORAGE_ERR_CORRUPT` or `STORAGE_ERR_UNSUPPORTED_VERSION` media.
+
+---
+
 ### `init_log_sector`
 
 ```c
@@ -118,7 +134,7 @@ The asynchronous logger decouples high-rate or interrupt-context producers from 
    - **Barrier 2:** `driver->sync()` succeeded.
 4. **Ordering:** Records are persisted in strict FIFO acceptance order with monotonically increasing global `seq` numbers. Batches commit in strict FIFO order.
 5. **Flush isolation:** `zinf_request_flush()` / `zinf_flush()` seals the current open batch covering all prior accepted submissions. Submissions arriving afterward enter a newer batch and cannot delay completion of the flushed batch.
-6. **Card removal / replacement:** Close the logger with `zinf_close()` before removing or replacing storage media, then initialize the new card and open/format a new session afterward. Hot-swapping while open is not supported.
+6. **Card removal / replacement & hot-swap:** Close the logger with `zinf_close()` before removing media, or use the built-in `zinf_media_monitor_t` / `zinf_media_poll()` helper together with `zinf_remount()` and `zinf_logger_reopen()` to cleanly close/deinit on card removal and remount/reopen on card insertion using the same fixed workspace.
 
 ### Key Types
 
@@ -265,7 +281,27 @@ Orderly shutdown: atomically rejects any new `zinf_submit()` calls with `STORAGE
 
 ---
 
-## 3. Synchronous Write & Read APIs (`core/api/api.h`)
+### `zinf_logger_reopen` & Card Hot-Swap Monitor (`core/async/zinf_async.h`)
+
+```c
+uint8_t zinf_logger_reopen(zinf_logger_t *log, zinf_ctx_t *ctx);
+
+uint8_t zinf_media_monitor_init(zinf_media_monitor_t *mon, zinf_ctx_t *ctx,
+                                zinf_logger_t *logger,
+                                bool (*card_present)(void *user_ctx),
+                                void *user_ctx,
+                                bool auto_format_if_blank,
+                                uint16_t format_flags);
+
+zinf_media_event_t zinf_media_poll(zinf_media_monitor_t *mon);
+```
+
+- `zinf_logger_reopen()` re-attaches a closed `zinf_logger_t` to a freshly remounted Format v5 `zinf_ctx_t`, keeping the caller's fixed workspace, completion callback, and lock hooks intact.
+- `zinf_media_poll()` detects card-presence transitions (`ZINF_MEDIA_REMOVED`, `ZINF_MEDIA_INSERTED`, `ZINF_MEDIA_INSERT_ERR`, `ZINF_MEDIA_UNCHANGED`), automatically closing the logger and deinitializing the driver on removal and running `zinf_remount()` + `zinf_logger_reopen()` on insertion.
+
+---
+
+## 3. Synchronous Write, Readback & Offload APIs (`core/api/api.h`)
 
 ### `zinf_write_record`
 
@@ -336,6 +372,22 @@ int     write_sector(zinf_ctx_t *ctx, uint64_t sector, const uint8_t *buffer);
 
 ---
 
+### Embedded Readback / Telemetry Offload Cursor (`zinf_reader_*`)
+
+Zero-heap, caller-allocated iterator for reading committed records chronologically across linear and wrapped ring Format v5 volumes (as well as legacy `0x81`/`0x01` sectors) — ideal for BLE, LoRa, Wi-Fi, or UART telemetry offload:
+
+```c
+uint8_t zinf_reader_init(zinf_reader_t *r, zinf_ctx_t *ctx);
+uint8_t zinf_reader_seek_seq(zinf_reader_t *r, uint64_t min_seq);
+uint8_t zinf_reader_next(zinf_reader_t *r, zinf_record_view_t *out);
+```
+
+- `zinf_reader_init()` positions `*r` at the oldest committed sector (`tail_sector` when ring-wrapped, else `metadata_sectors`).
+- `zinf_reader_seek_seq()` fast-skips committed `0x82` sectors whose records precede `min_seq` and positions `*r` so the next `zinf_reader_next()` returns the first record with `seq >= min_seq` (or `STORAGE_ERR_EOF` when caught up).
+- `zinf_reader_next()` populates `out` (`seq`, `sector`, `boot_session`, `record_index`, `type_id`, `time_base`, `timestamp`, `wire_len`, `wire`). Unpack `out->wire` safely using the generated `<type>_from_wire(out->wire, out->wire_len, &sample)`. Unreadable sectors are skipped and counted in `r->skipped_sectors`. Returns `STORAGE_ERR_EOF` (`13`) at end of log.
+
+---
+
 ## 4. Fault Detection and Recovery (`core/api/api.h`)
 
 All recovery calls are explicit (never triggered implicitly during writes or reads):
@@ -350,11 +402,13 @@ uint8_t zinf_check_sector(zinf_ctx_t *ctx, uint64_t logical_sector,
 uint8_t zinf_recover_sector(zinf_ctx_t *ctx, uint64_t logical_sector);
 uint8_t zinf_scrub(zinf_ctx_t *ctx, uint64_t start, uint64_t end,
                    zinf_scrub_report_t *report);
+uint8_t zinf_scrub_volume(zinf_ctx_t *ctx, zinf_scrub_report_t *report);
 ```
 
 - `zinf_check_sector()` is pure read-only and populates `out->status[]` (`ZINF_MIRROR_OK`, `IO_ERR`, `CRC_FAIL`, `BLACKLIST`) and `out->valid_count`.
 - `zinf_recover_sector()` copies a verified valid mirror over failed mirrors, reads back to verify CRC, and blacklists physical LBAs whose repair fails. Returns `STORAGE_OK` only when every attempted repair verifies, `STORAGE_WARN_DEGRADED` if a target write/readback failed, `STORAGE_ERR_DRIVER` on source read error, or `STORAGE_ERR_UNRECOVERABLE` if no valid copy exists.
 - `zinf_scrub()` scans `[start..end]` inclusive without stopping early and records `checked`, `healthy`, `repaired`, `unrecoverable`, and `repair_failed` counts in `*report`.
+- `zinf_scrub_volume()` scrubs every committed logical sector of an opened volume in chronological order (handling both linear and wrapped ring volumes).
 
 ---
 
