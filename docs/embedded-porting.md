@@ -199,11 +199,58 @@ zinf_zephyr_logger_close(&g_zlog);
 - **Raspberry Pi 4:**
   - For an SD card wired to SPI header pins (`spidev` + GPIO CS), link `zinf::rpi4_spi` and call `zinf_rpi4_sd_init(&bus, &cfg)`.
   - For block devices (`/dev/mmcblk*`, USB drives, loopback `/dev/loop*`, SATA/NVMe SSDs), link `zinf::linux` and use `linux_driver` / `linux_driver_init_instance()`.
-- **Media Replacement & Power Loss:** Always call `zinf_close()` before removing a card. Unexpected power loss during writes or checkpoint updates leaves all previously acknowledged batches intact in Format v5; call `zinf_open()` on restart to resume seamlessly in a new `boot_session`.
+- **Media Replacement, Hot-Swap & Power Loss:** For orderly shutdown before removing media, call `zinf_close(&logger)` followed by `zinf_close_ctx(&ctx)`. For removable-card devices with a card-detect GPIO, use `zinf_media_monitor_init()` + `zinf_media_poll()` (which automatically closes/deinitializes on card removal and calls `zinf_remount()` + `zinf_logger_reopen()` on insertion while preserving your static workspace). Unexpected power loss during writes, ring retire-before-overwrite, or checkpoint updates leaves all previously acknowledged batches intact in Format v5; call `zinf_open()` on restart to resume seamlessly in a new `boot_session`.
 
 ---
 
-## 5. Verification in Renode
+## 5. Circular Ring Mode, Telemetry Offload & Card Hot-Swap Patterns
+
+### Circular / Ring Overwrite Mode
+Format long-running unattended loggers with `zinf_format_ring(&ctx)` instead of `zinf_format(&ctx)`. Once full, ZINF automatically publishes a Barrier-0 retire checkpoint before overwriting the oldest sectors, preserving crash safety without returning `STORAGE_ERR_FULL`:
+
+```c
+if (zinf_open(&ctx) == STORAGE_ERR_INVALID_FORMAT) {
+    zinf_format_ring(&ctx); /* circular overwrite with retire-before-overwrite safety */
+}
+```
+
+### Embedded Telemetry Offload (`zinf_reader_*`)
+Stream committed records over BLE, LoRa, Wi-Fi, or UART without heap allocation, resuming cleanly after disconnects using `zinf_reader_seek_seq()`:
+
+```c
+zinf_reader_t reader;
+zinf_record_view_t rec;
+if (zinf_reader_init(&reader, &ctx) == STORAGE_OK &&
+    zinf_reader_seek_seq(&reader, last_acked_seq + 1u) == STORAGE_OK) {
+    while (zinf_reader_next(&reader, &rec) == STORAGE_OK) {
+        if (rec.type_id == ZINF_TYPE_ENV_T_ID) {
+            env_t sample;
+            if (env_t_from_wire(rec.wire, rec.wire_len, &sample)) {
+                send_telemetry_frame(rec.seq, rec.boot_session, &sample);
+            }
+        }
+    }
+}
+```
+
+### Removable-Card Hot-Swap Polling
+```c
+zinf_media_monitor_t mon;
+zinf_media_monitor_init(&mon, &ctx, &g_logger, read_card_detect_pin, NULL,
+                        /* auto_format_if_blank = */ false, ZINF_FMT_LINEAR);
+
+/* Periodically from main loop / low-priority thread (NOT ISR): */
+switch (zinf_media_poll(&mon)) {
+case ZINF_MEDIA_REMOVED:    /* logger closed & SD driver deinited */ break;
+case ZINF_MEDIA_INSERTED:   /* card remounted & logger reopened   */ break;
+case ZINF_MEDIA_INSERT_ERR: /* inspect mon.last_status            */ break;
+default: break;
+}
+```
+
+---
+
+## 6. Verification in Renode
 
 The repository includes an automated Renode + Studio acceptance and power-loss test suite in [tests/renode/](../tests/renode/) covering:
 1. Non-destructive `zinf_open()` against pre-populated non-ZINF and damaged Format v5 images (verified by byte-for-byte SHA256).

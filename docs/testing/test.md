@@ -15,7 +15,7 @@ cd tests
 make -B run
 ```
 
-Runs **34 tests (2,420 assertions)** across four suites — no loop device, no sudo needed. Also supports AddressSanitizer and UndefinedBehaviorSanitizer:
+Runs **37 tests (2,867 assertions)** across four suites — no loop device, no sudo needed. Also supports AddressSanitizer and UndefinedBehaviorSanitizer:
 
 ```bash
 make -C tests clean all run CC="gcc -fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -28,7 +28,7 @@ Two image files are created and cleaned up automatically under `/var/tmp/`. For 
 | CRC | `test_crc.c` | 5 | `zinf_crc32()` correctness and bit sensitivity |
 | Storage | `test_storage.c` | 8 | Write/read round-trip, message log, metadata versioning, wraparound |
 | Fault | `test_fault.c` | 15 | Bitflip recovery, torn write, majority voting, **blacklist**, **health-check**, **recover**, **scrub** |
-| Durable v5 & Async | `test_durable_async.c` | 6 | Non-destructive open/format, alternating checkpoints & range checks, **20-case volatile/torn/sync power-loss matrix**, async queue saturation/flush isolation/storage-full, mock SPI SD CSD & shared bus, 4-thread pthread producer/worker concurrency |
+| Durable v5, Ring & Async | `test_durable_async.c` | 9 | Non-destructive open/format, alternating checkpoints & range checks, **20-case linear power-loss matrix**, **ring wraparound & 5-stage retire-before-overwrite power-loss matrix**, **embedded readback & `seek_seq` + gap skipping**, **card hot-swap / remount monitor**, async queue saturation/flush isolation/storage-full, mock SPI SD CSD & shared bus, 4-thread pthread producer/worker concurrency |
 
 ### Fault test breakdown
 
@@ -90,11 +90,12 @@ sudo zinf shell /dev/loop0
 Then type commands:
 
 ```
-> storage init
-> log init
+> log init           # or: log init --ring
+> info
 > cfg show
 > msg save 42
-> raid sensor 1 25
+> raid sensor 10 23.5 60.0
+> scrub
 > help
 ```
 
@@ -110,13 +111,14 @@ Outputs a CSV of throughput and latency across different chunk sizes.
 
 ---
 
-## 5. Image inspection (no sudo)
+## 5. Read-Only Image Inspection & Scrubbing (no sudo)
 
 ```bash
 zinf info /tmp/test.img
+zinf scrub /tmp/test.img
 ```
 
-Shows sector geometry and computed RAID offset for any image file.
+`zinf info` opens the volume strictly read-only via `zinf_open_readonly()`, displaying Format version, linear/ring mode, active checkpoint slot & generation, boot session, next sequence number, RAID offset, committed fill %, and message-log usage. `zinf scrub` verifies and repairs all committed mirrors.
 
 ---
 
@@ -144,7 +146,7 @@ rm /tmp/test.img
 
 ## 7. User testing
 
-See [`05-user-testing-protocol.md`](../tasks/05-user-testing-protocol.md) for the full protocol.
+See [User Test Evaluation](user-test-evaluation.md) for the user testing findings and protocol summary.
 
 ### Researchers
 At least 3 researchers must participate. Each reads measurement data from a ZINF-formatted device and exports it to CSV using ZINF Studio.
@@ -171,12 +173,18 @@ Exercises real compiled ARM Cortex-M4 ELF binaries on an emulated `STM32F4` Disc
 
 ---
 
-## 9. ZINF Studio Rust & Frontend Tests
+## 9. Shared Rust Crate, Headless CLI & ZINF Studio Tests
 
 ```bash
-# Rust export & FFI integration tests (counted, legacy v4, mixed types, dual CSV layouts)
+# Shared Rust decoder/exporter workspace tests (ring-wrapped v5, CSV, JSONL, Apache Parquet round-trips)
+cargo test --manifest-path crates/Cargo.toml --workspace
+
+# Build headless exporter CLI
+cargo build --manifest-path crates/Cargo.toml -p zinf-export
+
+# Studio Tauri backend integration tests (counted, legacy v4, mixed types, dual CSV layouts via zinf-core)
 cd zinf-studio/src-tauri && cargo test --lib
 
-# Svelte 5 type check & Vite production bundle
+# Svelte 5 + TailwindCSS v4 + shadcn-svelte type check (0 errors, 0 warnings) & Vite production bundle
 cd zinf-studio && bun run check && bun run build
 ```

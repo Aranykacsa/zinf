@@ -40,11 +40,14 @@ Installs `zinf` and `zinf-probe` to `/usr/local/bin` and registers the udev rule
 ## Format a Device
 
 ```bash
-# SD card or USB drive
+# SD card or USB drive (linear mode — stops with STORAGE_ERR_FULL when full)
 sudo zinf format /dev/sdb
 
+# Circular / ring overwrite mode (retire-before-overwrite crash-safe wraparound)
+sudo zinf format /dev/sdb --ring
+
 # Image file (useful for testing without hardware)
-dd if=/dev/zero of=experiment.img bs=1M count=4
+dd if=/dev/zero of=experiment.img bs=1M count=4 status=none
 zinf format experiment.img
 ```
 
@@ -55,22 +58,41 @@ Both commands explicitly initialize Format v5 metadata (alternating checkpoints 
 ## Inspect a Device
 
 ### Option A: Desktop GUI (Recommended)
-Open **ZINF Studio** and select the device in the sidebar. The **Explorer** tab provides a real-time summary of sector geometry, RAID offset, and usable capacity.
+Open **ZINF Studio** and select the device in the sidebar (or click **Open Disk Image (.img)** to inspect an image file directly without `losetup`). The **Explorer** tab displays live read-only volume summary cards (format version, linear/ring mode, active checkpoint slot & generation, RAID geometry, and fill progress) plus interactive time-series charts and multi-format export.
 
-### Option B: CLI
+### Option B: CLI (Strictly Read-Only)
 ```bash
 zinf info /dev/sdb
 ```
 
 Output:
 ```
-Image          : /dev/sdb
+Device         : /dev/sdb
+Format version : v5
+Write mode     : linear (stop when full)
+Checkpoint     : Slot A (generation=1)
+Boot session   : 0
+Next sequence  : 0
 Sector size    : 512
 Payload size   : 507
+Metadata sects : 4
 Mirrors        : 3
-Total sectors  : 7744512
-Usable sectors : 7744508
 RAID offset    : 2581502
+Total sectors  : 7744512
+Usable logical : 2581502
+Committed      : 0 (first=4, last=3, 0.0%)
+Message log    : 0 / 1024 bytes
+```
+
+Unformatted or damaged volumes return a non-zero exit code with a clear diagnostic (`ERR_INVALID_FORMAT` or `ERR_CORRUPT`) without modifying any bytes.
+
+### Option C: Headless Exporter CLI (`zinf-export`)
+Build `crates/zinf-export` for headless Linux / Raspberry Pi gateways (zero GUI dependencies):
+```bash
+cargo build --release --manifest-path crates/Cargo.toml -p zinf-export
+zinf-export info /dev/sdb --json
+zinf-export scrub /dev/sdb
+zinf-export export /dev/sdb --schema zinf.yaml --format parquet --layout combined --out dump.parquet
 ```
 
 ---
@@ -91,27 +113,29 @@ lsblk --properties-by file,udev -f /dev/sdb
 # → sdb   zinf    5
 ```
 
-For standard `lsblk -f` and `blkid` recognition (patches the system libblkid — takes ~1 min, requires internet):
+For standard `lsblk -f` and `blkid` recognition (patches the system `libblkid` with Format v4 + Format v5 Slot A/B fallback detection — takes ~1 min, requires internet):
 
 ```bash
 sudo make install-blkid
 # then:
-lsblk -f /dev/sdb        # → FSTYPE=zinf
-blkid /dev/sdb           # → TYPE="zinf"
+lsblk -f /dev/sdb        # → FSTYPE=zinf  FSVER=5
+blkid /dev/sdb           # → TYPE="zinf" VERSION="5"
 ```
 
 ---
 
-## Write and Verify Data
+## Write, Scrub, and Export Data
 
-### 1. Write via CLI
-One-shot sensor write:
+### 1. Write & Scrub via CLI
+One-shot sensor write and RAID mirror scrub:
 ```bash
-sudo zinf -d /dev/sdb raid sensor 1 23.5 65.0
+sudo zinf -d /dev/sdb raid sensor 10 23.5 65.0
+sudo zinf scrub /dev/sdb
 ```
 
-### 2. Verify via Studio
-Open **ZINF Studio**, select the device, and click **[ Extract Data ]** in the **Explorer** tab. The new record will appear instantly in the "Retro Creamy" table view.
+### 2. Inspect, Plot, & Export via Studio or CLI
+- **ZINF Studio:** Select the device (or open a `.img` file), click **Inspect** to view interactive time-series charts (with boot-session boundaries and sector-gap bands) and filterable record tables, or click **Export** to save **CSV**, **JSONL**, or **Apache Parquet** in **Combined** or **Per-Type** layouts.
+- **CLI:** Run `zinf export /dev/sdb --schema zinf.yaml --format csv --out dump.csv` (delegates to `zinf-export` when installed on `PATH`).
 
 ---
 
@@ -120,8 +144,10 @@ For advanced CLI tasks:
 ```bash
 sudo zinf shell /dev/sdb
 > help
-> raid sensor 2 23.5 65.0 24.1 62.3
+> info
+> raid sensor 50 23.5 65.0
 > msg save 42
+> scrub
 > cfg show
 ```
 

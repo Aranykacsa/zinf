@@ -18,26 +18,30 @@ description: Layer design, Format v5 durable commits, fixed-workspace async logg
                 │ zinf_submit / zinf_process        │ zinf_open / zinf_format
                 ▼                                   │ zinf_write_record / scrub
 ┌──────────────────────────────────────┐            │
-│   Fixed-Workspace Async Logger       │            │
+│   Fixed-Workspace Async Logger &     │            │
+│   Card Hot-Swap Monitor              │            │
 │   core/async/zinf_async.{c,h}        │            │
 │   - Zero-malloc ring buffer          │            │
 │   - ISR-safe nonblocking submit      │            │
 │   - Flush boundary isolation         │            │
 │   - Incremental 1-step commit FSM    │            │
+│   - zinf_media_poll() / reopen       │            │
 └───────────────┬──────────────────────┘            │
                 ▼                                   ▼
 ┌────────────────────────────────────────────────────────────────────┐
 │                          API Layer                                 │
 │   core/api/api.{c,h}   (umbrella header: src/include/zinf.h)       │
-│   zinf_format(), zinf_open(), zinf_open_readonly(),                │
+│   zinf_format[_ring](), zinf_open[_readonly](), zinf_remount(),    │
 │   zinf_write_record(), raid_sensor_values(), raid_read(),          │
-│   save_msg(), zinf_check_sector(), zinf_recover_sector(), scrub()  │
+│   zinf_reader_{init,seek_seq,next}(), save_msg(),                  │
+│   zinf_check_sector(), zinf_recover_sector(), zinf_scrub[_volume]()│
 └──────────────────────────────┬─────────────────────────────────────┘
                                ▼
 ┌────────────────────────────────────────────────────────────────────┐
 │                        Storage Engine                              │
 │   core/storage/storage.{c,h}                                       │
 │   - Format v5 alternating CRC32 checkpoints (Slot A / Slot B)      │
+│   - Optional ring planner + Barrier-0 retire-before-overwrite      │
 │   - Two-barrier write-ahead commits (sync data -> ckpt -> sync)    │
 │   - 0x82 typed framed records + 0x81 counted + legacy v4 read      │
 │   - RAID-1 mirroring across mirror_offset + majority voting        │
@@ -103,12 +107,17 @@ When `mirror_count >= 3`, `raid_read()` performs majority voting across CRC-vali
 
 ## Async Commit State Machine
 
-`zinf_process()` advances one incremental I/O step per call across five states:
+`zinf_process()` advances one incremental I/O step per call across up to seven states (including optional Barrier-0 retire-before-overwrite states when a circular ring volume wraps over older committed sectors):
 
 ```
 IDLE
-  │ (sealed batch available)
-  ▼
+  │ (sealed batch available; zinf_storage_plan_write() computes target LBAs)
+  ├─► [ring overwrite only] RETIRE_CKPT ──► writes retire checkpoint advancing tail_sector
+  │                               │
+  │                               ▼
+  │                         SYNC_RETIRE ──► Barrier 0: driver->sync() (old LBAs retired)
+  │                               │
+  ▼◄──────────────────────────────┘
 WRITE_MIRROR ──► writes 1 physical mirror of 1 packed 0x82 sector per call
   │ (all mirrors of all batch sectors written; >= 1 mirror succeeded per sector)
   ▼
@@ -126,7 +135,18 @@ COMMITTED    ──► updates ctx, releases workspace bytes, invokes on_complet
 
 - **Bare-metal (Option A):** ISRs and application code call `zinf_submit()` / `zinf_request_flush()`; the main loop calls `zinf_process()`, bounding latency per iteration to one sector write or one sync barrier.
 - **Zephyr RTOS:** `zinf_zephyr_logger_t` runs a dedicated worker thread woken by `k_sem_give()` from `notify_work` and calls `zinf_process()` until `zinf_has_work()` is false.
-- **Medium full (`STORAGE_ERR_FULL`):** Checked before writing any new sector; fails the batch terminally without touching previously committed data or advancing the checkpoint.
+- **Medium full (`STORAGE_ERR_FULL`) vs. Ring mode:** In linear mode, bounds are checked before writing any sector so full media fail the batch terminally without touching committed data. In ring mode (`zinf_format_ring()`), Barrier 0 durably retires old sectors before overwriting them so power loss never corrupts live readable sectors.
+
+---
+
+## Host Tooling & ZINF Studio Stack
+
+```
+crates/zinf-core (Rust + C11 storage core FFI)
+  ├── crates/zinf-export   ──► Headless CLI (scan, info, scrub, CSV/JSONL/Parquet export)
+  └── zinf-studio/src-tauri ──► Tauri 2 backend ──► Svelte 5 + TailwindCSS v4 + shadcn-svelte UI
+                                                    (Volume cards, interactive charts, table, YAML editor)
+```
 
 ---
 
@@ -142,9 +162,11 @@ Embedded targets frequently connect both the SD card and SPI sensors to a single
 1. Initialize target bus driver (STM32F4 / RP2350 / RPi4 / Zephyr / Linux)
 2. setup_storage(&ctx)              -> driver->init(), defaults, mirror_offset
 3. zinf_open(&ctx)                  -> non-destructive v5 recovery (new boot_session)
-     (or zinf_format(&ctx) explicitly on disposable / unformatted media)
-4. Optional: zinf_scrub(&ctx, ctx.log_sector + ctx.metadata_sectors, ctx.last_sector, &report)
+     (or zinf_format(&ctx) / zinf_format_ring(&ctx) explicitly on disposable media)
+4. Optional: zinf_scrub_volume(&ctx, &report)  -> verifies/repairs linear or wrapped ring mirrors
 5. zinf_logger_init(&logger, &cfg)  -> bind caller RAM workspace & completion callback
 6. Runtime: zinf_submit() from producers/ISRs + zinf_process() (or Zephyr worker)
-7. Shutdown / before card removal: zinf_close(&logger) -> drains all accepted batches
+            Optional: zinf_reader_init() / zinf_reader_seek_seq() / zinf_reader_next() for telemetry offload
+            Optional: zinf_media_poll(&monitor) for removable-card hot-swap & remount
+7. Shutdown / before card removal: zinf_close(&logger) + zinf_close_ctx(&ctx)
 ```

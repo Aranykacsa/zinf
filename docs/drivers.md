@@ -36,7 +36,7 @@ typedef struct driver_t {
 } driver_t;
 ```
 
-All LBAs are 64-bit (`uint64_t`). Format v5 calls `driver->sync(driver)` twice per durable batch commit (Barrier 1 after mirrored data writes; Barrier 2 after checkpoint publication).
+All LBAs are 64-bit (`uint64_t`). Format v5 calls `driver->sync(driver)` twice per linear batch commit (Barrier 1 after mirrored data writes; Barrier 2 after checkpoint publication), plus an upfront Barrier 0 after publishing a retire checkpoint when overwriting old sectors in circular/ring mode.
 
 ---
 
@@ -138,9 +138,11 @@ In-memory block device for host tests, ASan/UBSan verification, and power-loss s
 | Function | Purpose |
 |---|---|
 | `ram_driver_set_capacity(sectors)` | Configure capacity (call before `init`) |
-| `ram_driver_set_volatile_mode(bool)` | Buffer writes in a volatile cache until `ram_sync()` flushes them to durable backing store |
+| `ram_driver_set_cache_mode(int enabled)` | Buffer writes in a volatile cache until `ram_sync()` flushes them to durable backing store |
 | `ram_driver_power_loss()` | Discard all unsynced volatile writes (simulates sudden power cut) |
-| `ram_driver_set_fault_hooks(...)` | Inject write failures, torn partial sector writes, and `sync()` failures on exact calls |
+| `ram_driver_fail_on_write(n, torn_bytes)` | Fail the `n`-th write (optionally persisting a torn prefix of `torn_bytes` bytes) |
+| `ram_driver_fail_on_sync(n, flush_first)` | Fail the `n`-th `sync()` call (before or after flushing volatile cache) |
+| `ram_driver_reset_faults()` | Clear write/sync fault injection counters |
 | `ram_driver_corrupt(lba, off, val)` | Flip/overwrite a specific byte directly in backing store |
 | `ram_driver_drop_buffer()` | Wipe backing store to zeros |
 
