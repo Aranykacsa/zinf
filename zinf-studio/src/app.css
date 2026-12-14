@@ -6,19 +6,31 @@
 
   --color-background: #fdfbf7;
   --color-foreground: #1c1917;
-  
+
+  --color-card: #ffffff;
+  --color-card-foreground: #1c1917;
+
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1c1917;
+
   --color-primary: #44403c;
   --color-primary-foreground: #fdfbf7;
-  
+
   --color-secondary: #e7e5e4;
   --color-secondary-foreground: #1c1917;
-  
+
   --color-accent: #134e4a;
   --color-accent-foreground: #fdfbf7;
-  
+
   --color-muted: #f5f5f4;
   --color-muted-foreground: #78716c;
-  
+
+  --color-destructive: #dc2626;
+  --color-destructive-foreground: #fef2f2;
+
+  --color-warning: #d97706;
+  --color-warning-foreground: #fffbeb;
+
   --color-border: #d6d3d1;
   --color-input: #d6d3d1;
   --color-ring: #44403c;
@@ -30,36 +42,40 @@
 }
 
 @layer base {
-  :root {
-    --background: 40 40% 98%;
-    --foreground: 20 10% 10%;
-    --card: 40 40% 98%;
-    --card-foreground: 20 10% 10%;
-    --popover: 40 40% 98%;
-    --popover-foreground: 20 10% 10%;
-    --primary: 30 5% 25%;
-    --primary-foreground: 40 40% 98%;
-    --secondary: 30 10% 90%;
-    --secondary-foreground: 20 10% 10%;
-    --muted: 30 10% 96%;
-    --muted-foreground: 25 5% 45%;
-    --accent: 175 60% 19%;
-    --accent-foreground: 40 40% 98%;
-    --destructive: 0 84% 60%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 30 10% 85%;
-    --input: 30 10% 85%;
-    --ring: 30 5% 25%;
-    --radius: 0.5rem;
-  }
-}
-
-@layer base {
   * {
     @apply border-border;
   }
   body {
-    @apply bg-background text-foreground font-sans;
+    @apply bg-background text-foreground font-sans antialiased;
     font-feature-settings: "rlig" 1, "calt" 1;
   }
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    @apply outline-2 outline-offset-2 outline-ring;
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #d6d3d1;
+    border-radius: 9999px;
+    border: 2px solid #fdfbf7;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #a8a29e;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }

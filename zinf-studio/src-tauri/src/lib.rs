@@ -1,7 +1,5 @@
 mod commands;
-mod hardware;
 mod sdk_gen;
-mod zinf_ffi;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -11,6 +9,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             commands::scan_devices,
+            commands::inspect_volume,
             commands::extract_data,
             commands::verify_integrity,
             commands::generate_config,

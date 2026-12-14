@@ -1,0 +1,17 @@
+[package]
+name = "zinf-core"
+version = "0.2.0"
+edition = "2021"
+description = "Shared Rust decoder, volume inspector, scrubber, and CSV/JSONL/Parquet exporter for ZINF"
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+libc = "0.2"
+arrow-array = { version = "53", default-features = false }
+arrow-schema = { version = "53", default-features = false }
+parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
