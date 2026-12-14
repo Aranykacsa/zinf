@@ -1,5 +1,8 @@
 # Build artifacts
 /build/
+examples/*/build/
+tests/renode/baremetal_fw/build/
+tests/renode/zephyr_build/
 bin/
 obj/
 
@@ -18,5 +21,6 @@ tests/fault_results.csv
 # OS/editor junk
 .DS_Store
 *.swp
+.claude/
 
 src/testdisk.img

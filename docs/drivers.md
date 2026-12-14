@@ -3,7 +3,7 @@ id: drivers
 title: Drivers
 sidebar_label: Drivers
 sidebar_position: 7
-description: The driver_t interface, Linux, SD card, and mock driver implementations.
+description: The driver_t interface, hardened Linux block driver, SPI SD card core, pin-configurable target drivers, Zephyr SPI backend, and RAM fault driver.
 ---
 
 # Drivers
@@ -14,310 +14,138 @@ All storage backends implement the `driver_t` struct:
 
 ```c
 typedef struct driver_t {
-    /* metadata — filled by driver after init */
     const char *name;
     uint32_t    sector_size;
     uint64_t    total_size_bytes;
     uint64_t    total_sectors;
 
-    /* driver-private context pointer */
     void *ctx;
 
-    /* lifecycle */
     int  (*init)(driver_t *self);
     void (*deinit)(driver_t *self);
 
-    /* single-sector I/O (required) */
     int (*read_block)(driver_t *self, uint64_t lba, uint8_t *buf);
     int (*write_block)(driver_t *self, uint64_t lba, const uint8_t *buf);
 
-    /* multi-sector I/O (optional, NULL if not supported) */
+    /* Optional multi-sector transfers (NULL if unused) */
     int (*read_blocks)(driver_t *self, uint64_t lba, uint8_t *buf, uint32_t count);
     int (*write_blocks)(driver_t *self, uint64_t lba, const uint8_t *buf, uint32_t count);
 
-    /* optional flush */
+    /* Durability barrier — required for Format v5 power-loss guarantees */
     int (*sync)(driver_t *self);
 } driver_t;
 ```
 
-All LBA parameters are `uint64_t` to support devices larger than 2 TB.
-
-### Field Reference
-
-| Field | Required | Description |
-|---|---|---|
-| `name` | Yes | Human-readable driver name |
-| `sector_size` | Yes | Bytes per sector (512 for ZINF) |
-| `total_size_bytes` | After init | Device capacity in bytes |
-| `total_sectors` | After init | Device capacity in sectors |
-| `ctx` | Driver use | Private context (file descriptors, buffers, etc.) |
-| `init` | Yes | Open device, populate metadata fields |
-| `deinit` | Yes | Close device, free resources |
-| `read_block` | Yes | Read one sector at LBA |
-| `write_block` | Yes | Write one sector at LBA |
-| `read_blocks` | Optional | Read N sectors starting at LBA |
-| `write_blocks` | Optional | Write N sectors starting at LBA |
-| `sync` | Optional | Flush write buffers (NULL = no-op) |
+All LBAs are 64-bit (`uint64_t`). Format v5 calls `driver->sync(driver)` twice per durable batch commit (Barrier 1 after mirrored data writes; Barrier 2 after checkpoint publication).
 
 ---
 
-## Linux Driver (`drivers/linux/linux_driver.c`)
+## Linux Block Driver (`drivers/linux/linux_driver.{c,h}`)
 
-Targets Linux block devices and regular files via raw POSIX I/O. Default device: `/dev/loop0`.
+Supports:
+- **Linux loopback devices** (`/dev/loop*`) and regular disk image files
+- **Raspberry Pi 4 block devices** (`/dev/mmcblk*`, USB mass storage)
+- **SATA and NVMe SSDs** (`/dev/sd*`, `/dev/nvme*`), including **4Kn (4096-byte logical sector) drives**
 
-### Context
+### Key Durability & Alignment Features
 
-```c
-typedef struct {
-    int         fd;       // open file descriptor
-    const char *path;     // device path
-    uint8_t    *bounce;   // sector-aligned I/O buffer
-} linux_ctx_t;
-```
-
-### Global Instance
-
-```c
-driver_t linux_driver = {
-    .name        = "linux_raw",
-    .sector_size = 512,
-    .ctx         = &ctx,
-    .init        = linux_init,
-    .deinit      = linux_deinit,
-    .read_block  = linux_read,
-    .write_block = linux_write,
-    .read_blocks  = NULL,
-    .write_blocks = NULL,
-    .sync         = NULL,
-};
-```
-
-### `linux_driver_set_path`
-
-```c
-void linux_driver_set_path(const char *path);
-```
-
-Change the device path before calling `init`. Useful in tests to redirect the driver to a temporary image file rather than `/dev/loop0`.
-
-### `linux_init`
-
-1. Allocates a 512-byte aligned bounce buffer with `posix_memalign(512)`.  
-   Required for `O_DIRECT` — the kernel rejects unaligned buffers.
-2. Opens the device with `O_RDWR | O_DIRECT`.  
-   `O_DIRECT` bypasses the page cache for deterministic, cache-free I/O.
-3. Queries total device size with the `BLKGETSIZE64` ioctl (block devices only;  
-   for regular files this ioctl fails, `total_sectors` is set to 0).
-
-**Returns:** `DRIVER_OK` or `DRIVER_ERR_INIT`
-
-### `linux_read`
-
-```
-offset = lba * sector_size
-pread(fd, bounce, sector_size, offset)
-memcpy(buf, bounce, sector_size)
-```
-
-The bounce buffer mediates between the caller's potentially unaligned buffer and the kernel's `O_DIRECT` alignment requirement.
-
-**Returns:** `DRIVER_OK` or `DRIVER_ERR_IO`
-
-### `linux_write`
-
-```
-memcpy(bounce, buf, sector_size)
-offset = lba * sector_size
-pwrite(fd, bounce, sector_size, offset)
-```
-
-**Returns:** `DRIVER_OK` or `DRIVER_ERR_IO`
-
-### `linux_deinit`
-
-Closes the file descriptor and frees the bounce buffer. Logs to `stderr`.
-
-### Notes
-
-- To redirect I/O to a file, call `linux_driver_set_path("/var/tmp/myfile.img")` before `init`.
-- `O_DIRECT` is not supported on tmpfs (e.g. `/tmp` on most distros). Use a real filesystem (ext4, btrfs, xfs) for test images.
-- Requires `sudo` (or `CAP_SYS_RAWIO`) for direct block device access.
-- All driver messages go to `stderr` to avoid polluting benchmark CSV output on `stdout`.
+- **Hardware sector probing (`BLKSSZGET`):** Queries the device's physical/logical sector size at `init()` and aligns bounce buffers to `max(4096, phys_sector_size)` (required for `O_DIRECT` on NVMe/SATA SSDs).
+- **4Kn read-modify-write (RMW):** When ZINF's 512-byte sector is written to a 4096-byte logical sector drive, `linux_driver` transparently reads the enclosing aligned hardware block, patches the 512-byte slice, and writes the full aligned block back.
+- **`O_DIRECT` with safe fallback:** Opens with `O_RDWR | O_DIRECT` to bypass the kernel page cache; automatically falls back to `O_RDWR` on filesystems that reject `O_DIRECT` (e.g. `tmpfs`, `EINVAL`/`EOPNOTSUPP`).
+- **Explicit durability barrier (`linux_sync`):** Calls `fsync(fd)` and returns `DRIVER_ERR_IO` on failure, ensuring data and checkpoints flush past OS/drive caches.
+- **Multi-instance support:** Use `linux_driver_init_instance(driver_t *drv, linux_ctx_t *ctx, const char *path)` to operate multiple independent Linux devices in one process, or use the global `linux_driver` + `linux_driver_set_path(path)` convenience API.
 
 ---
 
-## SD Card Driver (`drivers/sd/sd_driver.c`)
+## SPI SD Card Core (`drivers/sd/sd_driver.{c,h}`)
 
-SPI-mode SD driver for embedded targets. Supports SD (v1), SDHC, and SDXC cards. Intended for microcontrollers; not compiled into the Linux binary.
+Hardware-agnostic SPI-mode SD / SDHC / SDXC driver supporting shared SPI buses.
 
 ### SPI Operations Interface
-
-The driver is hardware-agnostic. Callers provide a `sd_spi_ops_t` with platform-specific callbacks. The opaque `spi_handle_t` pointer is passed through to every callback so a single callback set can serve multiple SPI peripherals without globals.
 
 ```c
 typedef void *spi_handle_t;
 
 typedef struct sd_spi_ops_t {
-    void    (*cs_set)(spi_handle_t h, int active);          /* chip-select: active=1 asserts CS */
-    uint8_t (*xfer)  (spi_handle_t h, uint8_t tx);          /* full-duplex byte transfer */
-    void    (*tx_buf)(spi_handle_t h, const uint8_t *b, size_t n);  /* optional bulk TX */
-    void    (*rx_buf)(spi_handle_t h, uint8_t *b, size_t n);        /* optional bulk RX */
+    void    (*cs_set)(spi_handle_t h, int active);                  /* required: active=1 asserts CS */
+    uint8_t (*xfer)  (spi_handle_t h, uint8_t tx);                  /* required: 1-byte full-duplex  */
+    void    (*tx_buf)(spi_handle_t h, const uint8_t *b, size_t n);  /* optional bulk TX              */
+    void    (*rx_buf)(spi_handle_t h, uint8_t *b, size_t n);        /* optional bulk RX (sends 0xFF) */
+
+    /* Optional shared SPI bus & clock hooks */
+    void    (*bus_lock)(spi_handle_t h);                            /* acquire shared SPI bus        */
+    void    (*bus_unlock)(spi_handle_t h);                          /* release shared SPI bus        */
+    void    (*set_speed)(spi_handle_t h, uint32_t hz);              /* 400 kHz init -> run clock     */
 } sd_spi_ops_t;
 ```
 
-### Key Commands
+### Protocol Capabilities
 
-| Command | Description |
-|---|---|
-| CMD0 | GO_IDLE_STATE — reset to SPI mode |
-| CMD8 | SEND_IF_COND — voltage check (SD v2 detection) |
-| CMD17 | READ_SINGLE_BLOCK |
-| CMD18 | READ_MULTIPLE_BLOCK |
-| CMD24 | WRITE_BLOCK |
-| CMD25 | WRITE_MULTIPLE_BLOCK |
-| CMD58 | READ_OCR — CCS bit determines SDHC byte vs block addressing |
-| ACMD41 | SD_SEND_OP_COND — initialization with HCS=1 for SDHC |
+- **Initialization & capacity (`CMD0`, `CMD8`, `ACMD41`, `CMD58`, `CMD16`, `CMD9`):**
+  - Automatically handles SDHC/SDXC block addressing and SDSC byte addressing (`CMD16` sets 512B block length for SDSC).
+  - Reads the Card-Specific Data register via **`CMD9` (SEND_CSD)** for both CSD v1.0 (SDSC) and CSD v2.0 (SDHC/SDXC) and populates `sd_driver.total_sectors` and `sd_driver.total_size_bytes`.
+- **Durability barrier (`sd_sync`):** Waits for card busy release (`MISO == 0xFF`) and verifies zero error status via **`CMD13` (SEND_STATUS)** before returning `DRIVER_OK`.
+- **Shared SPI bus safety:** Every command sequence acquires `bus_lock`, holds SD CS low across the transaction, deasserts SD CS, clocks a trailing `0xFF` byte so the card releases MISO, and releases `bus_unlock` on every exit path.
 
-### Address Translation
+---
 
-SDHC/SDXC cards use block addresses. SD (v1) cards use byte addresses. The driver detects card type via CMD58 CCS bit after ACMD41 and applies the correct translation automatically.
+## Pin-Configurable Target Drivers (`drivers/targets/`)
 
-### Global Instance
+Pre-built SPI SD drivers with pin configuration, clock switching, and companion sensor-transfer helpers for shared SPI buses:
 
-```c
-extern driver_t sd_driver;
-```
+### 1. STM32F4 Bare-Metal (`stm32f4_spi_sd.{h,c}`)
 
-### `sd_driver_init_spi`
+Zero vendor HAL dependencies — directly configures STM32F4 RCC, GPIO alternate functions, and SPI1/SPI2/SPI3 registers. Verified in Renode (`stm32f4_discovery`) sharing SPI1 between an SD card (`PA4`) and a companion SPI sensor (`PC4`).
 
 ```c
-void sd_driver_init_spi(spi_handle_t handle, const sd_spi_ops_t *ops);
-```
-
-Call once before `ctx->driver->init()` to bind the platform SPI handle and callbacks. After this, call `ctx->driver->init(ctx->driver)` to run the SD initialization sequence (CMD0 → CMD8 → ACMD41 → CMD58).
-
-| Parameter | Notes |
-|---|---|
-| `handle` | Opaque pointer passed back into every callback — typically an MCU SPI peripheral handle. May be `NULL` if your callbacks do not need it. |
-| `ops` | `cs_set` and `xfer` are required. `tx_buf` and `rx_buf` may be `NULL`; the driver falls back to repeated `xfer()` calls. |
-
-`init()` populates `sd_driver.sector_size` (512) and leaves `total_sectors` at 0 — the SD protocol requires a separate CSD read for exact capacity, which is not yet implemented. Set `mirror_offset` from your known card size or from the value reported by `BLKGETSIZE64` on the host.
-
-**RP2350 / Pico SDK example:**
-
-```c
-static void my_cs_set(spi_handle_t h, int active) {
-    (void)h;
-    gpio_put(SD_PIN_CS, active ? 0 : 1);
-}
-
-static uint8_t my_xfer(spi_handle_t h, uint8_t tx) {
-    (void)h;
-    uint8_t rx = 0;
-    spi_write_read_blocking(spi0, &tx, &rx, 1);
-    return rx;
-}
-
-static void my_tx_buf(spi_handle_t h, const uint8_t *buf, size_t len) {
-    (void)h;
-    spi_write_blocking(spi0, buf, len);
-}
-
-static void my_rx_buf(spi_handle_t h, uint8_t *buf, size_t len) {
-    (void)h;
-    spi_read_blocking(spi0, 0xFF, buf, len);
-}
-
-static const sd_spi_ops_t my_ops = {
-    .cs_set  = my_cs_set,
-    .xfer    = my_xfer,
-    .tx_buf  = my_tx_buf,
-    .rx_buf  = my_rx_buf,
+zinf_stm32f4_spi_cfg_t cfg = {
+    .spi_base     = ZINF_STM32F4_SPI1_BASE,
+    .apb_clock_hz = 16000000u,
+    .spi_af       = 5u,
+    .sck_port     = ZINF_STM32F4_GPIOA, .sck_pin  = 5u,
+    .miso_port    = ZINF_STM32F4_GPIOA, .miso_pin = 6u,
+    .mosi_port    = ZINF_STM32F4_GPIOA, .mosi_pin = 7u,
+    .cs_port      = ZINF_STM32F4_GPIOA, .cs_pin   = 4u,
+    .bus_lock     = my_lock,
+    .bus_unlock   = my_unlock,
 };
-
-/* In your init sequence: */
-sd_driver_init_spi(NULL, &my_ops);
-zinf_ctx->driver = &sd_driver;
-zinf_ctx->driver->init(zinf_ctx->driver);
+zinf_stm32f4_sd_init(&bus, &cfg);
+zinf_stm32f4_spi_init_cs(ZINF_STM32F4_GPIOC, 4u); /* companion sensor */
 ```
 
-See [Embedded Porting Guide](embedded-porting.md) for the complete RP2350 wiring and first-boot initialization pattern.
+Use `zinf_stm32f4_spi_transfer_device(&bus, port, pin, tx, rx, len)` to talk to sensors sharing the SPI bus.
+
+### 2. RP2350 / Raspberry Pi Pico 2 (`rp2350_spi_sd.{h,c}`)
+
+Uses Pico SDK `hardware_spi` and `hardware_gpio` with configurable `spi_port`, `pin_miso`, `pin_mosi`, `pin_sck`, `pin_cs`, `init_baud_hz` (default 400 kHz), `run_baud_hz` (default 12 MHz), optional `bus_lock`/`bus_unlock`, and `zinf_rp2350_spi_transfer_device()`.
+
+### 3. Raspberry Pi 4 Linux Userspace SPI (`rpi4_spi_sd.{h,c}`)
+
+Uses `/dev/spidevX.Y` (`SPI_NO_CS` so multi-byte SD frames hold CS continuously) and Linux GPIO chardev (`/dev/gpiochip0`, configurable BCM GPIO line for CS), plus optional `bus_lock`/`bus_unlock` (e.g. `pthread_mutex`) and `zinf_rpi4_spi_transfer_device()`. For Raspberry Pi 4 block devices (`/dev/mmcblk*`), use `linux_driver` directly.
+
+### 4. Zephyr RTOS SPI Backend (`zephyr/zinf_zephyr.{h,c}`)
+
+Enabled by `CONFIG_ZINF_SD_SPI=y`. Uses Zephyr's `spi_transceive()` (`SPI_HOLD_ON_CS` with split 400 kHz init and run-speed `spi_config` structs) and manual `gpio_dt_spec` CS control with a shared `struct k_mutex *bus_mutex`. Provides `ZINF_ZEPHYR_SD_INIT_DT_CS()` and `zinf_zephyr_spi_transfer_sensor()`.
 
 ---
 
-## Mock / RAM Driver (`drivers/mock/ram_driver.c`)
+## Mock / RAM Driver (`drivers/mock/ram_driver.{c,h}`)
 
-An in-memory block device backed by a `malloc`'d heap buffer. Used exclusively by the test suite and fuzz engine — never compiled into production builds.
+In-memory block device for host tests, ASan/UBSan verification, and power-loss simulation.
 
-### Global Instance
+### Key Test & Fault-Injection Helpers
 
-```c
-extern driver_t ram_driver;
-```
-
-### Configuration Functions
-
-```c
-void ram_driver_set_capacity(uint64_t sectors);
-```
-
-Set the number of sectors (default: 65536 = 32 MB). Call before `init`.
-
-```c
-void ram_driver_corrupt(uint64_t lba, uint32_t offset, uint8_t val);
-```
-
-Directly overwrite one byte in the backing buffer at `lba * sector_size + offset`. Used for fault injection — simulates bitflips, torn writes, and zero-fill without going through the driver interface.
-
-```c
-void ram_driver_drop_buffer(void);
-```
-
-Wipe the entire backing buffer to zeros. Simulates a power-loss / cold-boot state for testing recovery sequences.
-
-### Characteristics
-
-| Property | Value |
+| Function | Purpose |
 |---|---|
-| `name` | `"ram_mock"` |
-| `sector_size` | 512 |
-| `total_sectors` | 65536 (default) |
-| I/O method | `memcpy` |
-| `read_blocks` / `write_blocks` | Not implemented (NULL) |
-| `sync` | No-op (NULL) |
-
-The RAM driver supports `read_block` and `write_block` only. Returns `DRIVER_ERR_IO` for out-of-bounds LBA accesses.
-
----
-
-## Embedded Stub (`drivers/embedded/embedded_driver.c`)
-
-A compilable placeholder for new embedded targets. All functions return `DRIVER_ERR_INIT` or `DRIVER_ERR_IO`. Copy this file as a starting point when adding a new platform driver — the `driver_t` initializer, struct layout, and function signatures are all correct.
+| `ram_driver_set_capacity(sectors)` | Configure capacity (call before `init`) |
+| `ram_driver_set_volatile_mode(bool)` | Buffer writes in a volatile cache until `ram_sync()` flushes them to durable backing store |
+| `ram_driver_power_loss()` | Discard all unsynced volatile writes (simulates sudden power cut) |
+| `ram_driver_set_fault_hooks(...)` | Inject write failures, torn partial sector writes, and `sync()` failures on exact calls |
+| `ram_driver_corrupt(lba, off, val)` | Flip/overwrite a specific byte directly in backing store |
+| `ram_driver_drop_buffer()` | Wipe backing store to zeros |
 
 ---
 
 ## Implementing a New Driver
 
-To port ZINF to a new platform:
-
-1. Create `drivers/<target>/<target>_driver.c`.
-   `drivers/embedded/embedded_driver.c` is a compilable stub — all functions return errors but the file structure, `driver_t` initializer, and function signatures are correct. Copy it as a starting point and replace the function bodies.
-2. Define a private context struct for your hardware state.
-3. Implement `init`: open/initialize the storage peripheral, fill `total_sectors` and `total_size_bytes`.
-4. Implement `read_block` and `write_block`: read/write exactly `sector_size` bytes at the given 64-bit LBA.
-5. Optionally implement `read_blocks`/`write_blocks` for DMA or burst transfers.
-6. Create `platform/platform_<target>.c` that sets `zinf_ctx->driver = &<target>_driver`.
-7. Update the Makefile (or CMakeLists.txt) to compile your new files instead of the Linux ones.
-
-The rest of the ZINF codebase (API, storage engine, CRC) requires no changes.
-
----
-
-## Return Codes Summary
-
-| Code | Value | Returned by |
-|---|---|---|
-| `DRIVER_OK` | 0 | All functions on success |
-| `DRIVER_ERR_IO` | 1 | `read_block`, `write_block` on I/O failure |
-| `DRIVER_ERR_INIT` | 2 | `init` on initialization failure |
-| `DRIVER_ERR_PARAM` | 3 | Any function if a parameter is invalid |
+Copy `src/drivers/embedded/embedded_driver.c` as a starting template and implement `init` (populating `sector_size`, `total_sectors`, `total_size_bytes`), `deinit`, `read_block`, `write_block`, and `sync`. No changes to the storage engine or async logger are needed.

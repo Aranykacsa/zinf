@@ -3,181 +3,187 @@ id: data-formats
 title: Data Formats
 sidebar_label: Data Formats
 sidebar_position: 4
-description: Sector, metadata, and sensor wire layouts with byte-level field references.
+description: Format v5 alternating checkpoints, typed record streams, timestamps, RAID layout, and legacy v4 reference.
 ---
 
 # Data Formats
 
 ## Sector Layout (512 bytes)
 
-Every data sector written by ZINF has the same structure:
+Every data sector written by ZINF shares the same outer envelope:
 
 ```
 Offset   Size   Field
 ------   ----   -----
-0        1      Header byte  (caller-defined, e.g. 0x01 for sensor data)
-1        507    Payload      (raw data bytes)
-508      4      CRC32        (little-endian, covers bytes 0–507)
+0        1      Header byte:
+                  0x82 — Format v5 typed framed record stream (mixed types, optional timestamps)
+                  0x81 — Counted single-type sensor records (zero-safe)
+                  0x01 — Legacy uncounted sensor records (read-only compatibility)
+1        507    Payload (SECTOR_SIZE - HEADER_SIZE - 4)
+508      4      CRC32 (uint32 little-endian, covers bytes 0..507)
 ```
 
-Total: 512 bytes = 1 + 507 + 4
-
-The CRC covers both the header and the payload, so a corrupted header is also detectable.
+Total: `512 = 1 + 507 + 4` bytes. The CRC32 covers both the header byte and the payload, so header corruption is detected alongside payload corruption.
 
 ---
 
-## Log Metadata Sector (format v4 — magic prefix + 64-bit LBA)
+## Format v5 Alternating Checkpoints
 
-The first sector (`log_sector`, default 0) stores log state. Its contents:
+Format v5 replaces the single-sector v4 metadata header with **two alternating physical checkpoint sectors** at `log_sector + 0` (Slot A) and `log_sector + 1` (Slot B). Each checkpoint is independently CRC32-protected and carries a 64-bit monotonic generation counter.
 
 ```
-Offset   Size   Field
-------   ----   -----
-[Magic header]
-0        4      Magic bytes: 'Z','I','N','F'  (0x5A 0x49 0x4E 0x46)
-4        2      Format version: 4 (uint16, little-endian)
-6        2      Reserved (0x00 0x00)
-
-[Copy slot 0 — starts at META_COPY_SLOT_BASE = 8]
-8        8      last_sector  — last written data LBA (uint64, little-endian)
-16       2      version      — monotonic write counter (uint16, little-endian)
-
-[Copy slot 1]
-18       8      last_sector  (redundant copy)
-26       2      version
-
-[Copy slot 2]
-28       8      last_sector  (redundant copy)
-36       2      version
-
-[Common fields]
-38       2      write_pos    — current message log write position (uint16, little-endian)
-40       1      flags        — reserved (0x00)
-41     471      Message log data (first 471 bytes)
+Offset     Size      Field
+------     ----      -----
+0          4         Magic bytes: 'Z','I','N','F' (0x5A 0x49 0x4E 0x46)
+4          2         Format version: 5 (uint16 LE)
+6          2         Flags (uint16 LE; bit 0 = ZINF_CKPT_FLAG_MSG_INLINE)
+8          8         generation       — monotonic commit counter >= 1 (uint64 LE)
+16         8         last_sector      — last committed logical LBA (uint64 LE)
+24         4         boot_session     — session counter incremented on write open (uint32 LE)
+28         4         sector_size      — bytes per sector, e.g. 512 (uint32 LE)
+32         8         mirror_offset    — sector stride between RAID mirrors (uint64 LE)
+40         8         next_seq         — next global record sequence number (uint64 LE)
+48         1         mirror_count     — RAID mirror count (1..MAX_MIRRORS)
+49         1         metadata_sectors — total reserved metadata sectors (>= 2, default 4)
+50         2         msg_write_pos    — committed message-log byte length (uint16 LE)
+52         12        Reserved (zero-filled)
+64         S - 68    Inline message log when metadata_sectors == 2 (444 bytes for S=512);
+                     zero-filled when metadata_sectors >= 3
+S - 4      4         CRC32 over bytes [0 .. S-5] (uint32 LE)
 ```
 
-Constants (from `config.h`):
+### Key Constants (`config.h`)
 
 | Constant | Value | Description |
 |---|---|---|
 | `META_MAGIC_B0..B3` | `0x5A,0x49,0x4E,0x46` | ASCII `ZINF` magic |
-| `META_FORMAT_VER` | `4` | On-disk format version |
-| `META_MAGIC_SIZE` | `8` | Magic header size (4 magic + 2 version + 2 reserved) |
-| `META_COPY_SLOT_BASE` | `8` | Byte offset where copy slots begin (= `META_MAGIC_SIZE`) |
-| `META_COPY_STRIDE` | `10` | Bytes per copy slot (8 LBA + 2 version) |
-| `META_COPIES` | `3` | Redundant copy slots |
-| `META_WRITE_POS_OFF` | `38` | Offset of `write_pos` field |
-| `META_FLAGS_OFF` | `40` | Offset of `flags` byte |
-| `META_HDR_SIZE` | `41` | Total header size; message log starts here |
+| `META_FORMAT_VER` | `5` | Active on-disk format version |
+| `META_FORMAT_VER_V4` | `4` | Legacy format version (read-only in Studio/tools) |
+| `ZINF_METADATA_SECTORS` | `4` | Default reserved metadata sectors in `zinf.yaml` |
+| `ZINF_CKPT_SLOTS` | `2` | Alternating checkpoint slots (`log_sector+0`, `log_sector+1`) |
+| `ZINF_CKPT_HDR_SIZE` | `64` | Fixed header bytes before inline message log |
+| `ZINF_CKPT_INLINE_MSG_CAP` | `444` | Inline message-log capacity when `metadata_sectors == 2` |
+| `ZINF_CKPT_FLAG_MSG_INLINE` | `0x0001` | Set when message log is stored inline inside checkpoints |
 
-The adjacent sector (`log_sector + 1`) holds the continuation of the message log:
+### Durable Commit Protocol & Power-Loss Recovery
 
-```
-Offset   Size   Field
-------   ----   -----
-0        512    Message log continuation (all 512 bytes)
-```
+Publishing a durable batch follows a strict two-barrier write-ahead sequence:
 
-Total message log capacity: 471 + 512 = **983 bytes** (`MSG_LOG_TOTAL_CAP`)
+1. Write all mirrored data sectors for the batch starting at `last_sector + 1`.
+2. **Barrier 1:** Call `driver->sync()` so data sectors reach persistent storage before metadata advances.
+3. Write the next checkpoint (`generation + 1`, updated `last_sector` and `next_seq`) into the inactive slot (`1 - active_ckpt_slot`). The previous committed checkpoint in `active_ckpt_slot` remains untouched.
+4. **Barrier 2:** Call `driver->sync()` so the new checkpoint reaches persistent storage.
+5. Update RAM state (`active_ckpt_slot`, `generation`, `last_sector`, `next_seq`) and acknowledge durable completion.
 
-### Version Counter
+On restart, `zinf_open()` reads both Slot A and Slot B without modifying the medium. For each slot it validates:
+- `ZINF` magic and version `5`
+- Full-sector CRC32 over `[0 .. sector_size - 5]`
+- Non-zero `generation`, valid `sector_size`, `mirror_count`, `metadata_sectors >= 2`, and `mirror_offset`
+- In-range `last_sector` (`>= log_sector + metadata_sectors - 1` and `< log_sector + metadata_sectors + mirror_offset`)
 
-Three copy slots each record the `last_sector` LBA and a monotonic 16-bit version counter.
-On each metadata write, the next copy slot is chosen in round-robin order and its version incremented by one.
-The slot with the highest version is the authoritative copy.
+The valid slot with the highest `generation` is selected. If a power loss tore the newest checkpoint write, its CRC fails and ZINF falls back cleanly to the intact prior slot; any uncommitted data written beyond `last_sector` is invisible to readers and safely overwritten by subsequent appends.
 
-Comparison uses modular arithmetic to handle 0xFFFF → 0x0000 wraparound correctly:
+### Format v5 Message Log Layout
 
-```
-V_new is newer than V_old  iff  (V_new - V_old) mod 2^16 < 2^15
-```
+- **`metadata_sectors >= 3` (default `4`):** Sectors `[log_sector + 2 .. log_sector + metadata_sectors - 1]` form a dedicated message-log region (`(metadata_sectors - 2) * sector_size` bytes; **1,024 bytes** for the default 4 metadata sectors). `save_msg()` writes and syncs the message-log sector first, then advances `msg_write_pos` in the next alternating checkpoint and syncs again.
+- **`metadata_sectors == 2` (compact):** Message bytes are copied into `[64 .. sector_size - 5]` (`444` bytes) of the next alternating checkpoint with `ZINF_CKPT_FLAG_MSG_INLINE`, committing atomically with the checkpoint itself.
 
-This guarantees that the most recent consistent state is always recoverable even if power is lost mid-write — a partially-written slot will have an invalid or stale version and will be ignored during recovery.
+Use `zinf_msg_log_capacity(ctx)` to query the active capacity at runtime.
 
 ---
 
-## Sensor Wire Format (8 bytes)
+## Typed Framed Record Stream Sector (`0x82`)
 
-`sensor_t` is serialized to 8 bytes by `sensor_t_to_wire()` (generated by `zinf_gen.py`):
+Format v5 writes typed measurements (including mixed types from multiple producers and optional timestamps) inside `0x82` sectors. Complete records are packed sequentially and never split across sector boundaries.
 
-```
-Offset   Size   Field
-------   ----   -----
-0        4      temp      — float32, little-endian
-4        4      humidity  — float32, little-endian
-```
-
-Example: temp = 23.5°C, humidity = 65.0%
+### Payload Header (16 bytes, at sector offset 1..16)
 
 ```
-hex: 00 00 BC 41   3E 83 82 42
+Payload Offset   Size   Field
+--------------   ----   -----
+0                4      boot_session  — session ID of writer (uint32 LE)
+4                8      first_seq     — global sequence number of record 0 in this sector (uint64 LE)
+12               2      record_count  — number of framed records in this sector (uint16 LE)
+14               2      used_bytes    — payload bytes used including this 16-byte header (uint16 LE)
+16               ...    Packed records (up to PAYLOAD_SIZE = 507 bytes total; remainder zero-filled)
+```
+
+Within a sector, record index `i` (`0 <= i < record_count`) has global log sequence number `seq = first_seq + i`. Sequence numbers advance monotonically across records, batches, and restarts independently of timestamps.
+
+### Per-Record Frame
+
+```
+Record Offset    Size        Field
+-------------    ----        -----
+0                1           type_id   — YAML data_types[].id (1..255)
+1                1           flags     — bits [2:0] = time_base (ZINF_TIME_*); bits [7:3] = 0
+2                2           wire_len  — byte length of wire_data (uint16 LE)
+4                0 or 8      timestamp — uint64 LE (present only if time_base != ZINF_TIME_NONE)
+4 or 12          wire_len    wire_data — little-endian serialized struct fields
+```
+
+Because every record carries an explicit `wire_len` and the sector carries `record_count`, all-zero measurements are preserved unambiguously and never confused with zero padding.
+
+### Sample Timestamp Time Bases
+
+| Constant | Value | Size | CSV `time_base` | CSV `timestamp` representation |
+|---|---|---|---|---|
+| `ZINF_TIME_NONE` | `0` | 0 B | `""` (empty) | `""` (empty) |
+| `ZINF_TIME_UTC_MS` | `1` | 8 B | `utc_ms` | ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`) |
+| `ZINF_TIME_BOOT_MS` | `2` | 8 B | `boot_ms` | Unsigned integer milliseconds (distinguished by `boot_session`) |
+| `ZINF_TIME_UTC_US` | `3` | 8 B | `utc_us` | ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.uuuuuuZ`) |
+| `ZINF_TIME_BOOT_US` | `4` | 8 B | `boot_us` | Unsigned integer microseconds (distinguished by `boot_session`) |
+
+---
+
+## Single-Type Counted (`0x81`) and Legacy (`0x01`) Sensor Sectors
+
+`raid_sensor_values()` writes `sensor_t` structs serialized in little-endian order (8 bytes: `float32 temp`, `float32 humidity`) into `0x81` counted sectors:
+
+- Sector offset `0`: `0x81` (`ZINF_HDR_COUNTED_SENSOR`)
+- Offsets `1..505`: 1 to 63 complete records, zero-filled after the last record
+- Offsets `506..507`: record count (`uint16 LE`, includes all-zero measurements)
+- Offsets `508..511`: CRC32
+
+Older images using header `0x01` (`ZINF_HDR_LEGACY_SENSOR`) contain no per-sector record count or batch boundary. Studio still reads `0x01` sectors in read-only mode and emits a legacy compatibility notice explaining that all-zero measurements and cross-sector splits are ambiguous in `0x01` sectors.
+
+Example `sensor_t` wire encoding (`temp = 23.5`, `humidity = 65.0`):
+
+```
+hex: 00 00 BC 41   00 00 82 42
      └── 23.5 ──┘  └── 65.0 ──┘
 ```
 
 ---
 
-## RAID Physical Address Calculation
+## Legacy Format v4 Compatibility
 
-Given:
-- `base_cursor` — sector index of the first chunk to write (= `last_log_index + 1`)
-- `chunk_index` — 0-based index within the current write batch
-- `mirror_num` — 0-based mirror index (0 … mirror_count-1)
-- `mirror_offset` — stored in `zinf_ctx_t`, computed from device size
+Legacy Format v4 stored three 10-byte copy slots `(last_sector, uint16 version)` inside a single sector (`log_sector + 0`, bytes `8..37`) without a CRC, followed by a 983-byte message log across `log_sector + 0` (`[41..511]`) and `log_sector + 1` (`[0..511]`).
 
-Physical sector address:
-
-```
-physical = base_cursor + chunk_index + mirror_num * mirror_offset
-```
-
-### Example (mirror_offset = 5119, base_cursor = 2)
-
-| Chunk | Mirror 0 | Mirror 1 |
-|---|---|---|
-| 0 | 2 | 5121 |
-| 1 | 3 | 5122 |
-| 2 | 4 | 5123 |
+- **Embedded firmware (`zinf_open()`):** Rejects legacy Format v4 media with `STORAGE_ERR_UNSUPPORTED_VERSION` (`12`) and **never modifies any bytes on the medium**. Re-formatting requires an explicit `zinf_format()` call.
+- **ZINF Studio & host tools (`zinf_open_readonly()`):** Detects Format v4, reconstructs geometry and cursor state without writing to the device, decodes `0x81`/`0x01` sectors, and displays a legacy notice in the UI and export report.
 
 ---
 
-## Full Sector Allocation Map
+## RAID Physical Address Calculation & Allocation Map
+
+Given `mirror_offset = floor((total_sectors - metadata_sectors) / mirror_count)` and logical data sector `L` (`L >= log_sector + metadata_sectors`):
 
 ```
-Sector          Purpose
-------          -------
-0               Log metadata (primary)   — 41-byte header + 471 bytes message log
-1               Log metadata (secondary) — 512 bytes message log continuation
-2 .. M-1        Data, Mirror 0
-M .. end-1      Data, Mirror 1 (physical = logical + mirror_offset)
+physical_sector(L, m) = L + m * mirror_offset    for m in {0 .. mirror_count - 1}
 ```
 
-Where `M = 2 + mirror_offset` (first mirror 1 sector).
-
-For a 5 MB device (10240 sectors, mirror_offset = 5119):
+### Default Allocation Map (`log_sector = 0`, `metadata_sectors = 4`, `mirror_count = 3`)
 
 ```
-Sector 0         → metadata primary
-Sector 1         → metadata secondary
-Sectors 2..5120  → data mirror 0  (5119 data sectors)
-Sectors 5121..10239 → data mirror 1  (5119 data sectors)
+Sector                      Purpose
+------                      -------
+0                           Format v5 Checkpoint Slot A (CRC32-protected)
+1                           Format v5 Checkpoint Slot B (CRC32-protected)
+2 .. 3                      Dedicated message log (1,024 bytes)
+4 .. 4 + M - 1              Data sectors, Mirror 0
+4 + M .. 4 + 2*M - 1        Data sectors, Mirror 1
+4 + 2*M .. 4 + 3*M - 1      Data sectors, Mirror 2
 ```
 
----
-
-## Log Sector Initialization Values
-
-After `init_log_sector()`, sector 0 contains:
-
-```
-[0..3]   Magic: 0x5A 0x49 0x4E 0x46  ('Z','I','N','F')
-[4..5]   Version: 0x04 0x00
-[6..7]   Reserved: 0x00 0x00
-[8..17]  Copy slot 0: last_sector=0 (8 bytes LE), version=0 (2 bytes LE)
-[18..27] Copy slot 1: same zeros
-[28..37] Copy slot 2: same zeros
-[38..39] write_pos = 0 (2 bytes LE)
-[40]     flags = 0x00
-[41..511] 0x00 (empty message log)
-```
-
-Sector 1 is zeroed entirely.
+Where `M = mirror_offset`. For a 1 MiB card (`2,048` sectors, `metadata_sectors = 4`, `mirror_count = 3`), `M = floor((2048 - 4) / 3) = 681` logical data sectors per mirror.

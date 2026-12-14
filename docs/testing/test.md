@@ -15,15 +15,20 @@ cd tests
 make -B run
 ```
 
-Runs **28 tests** across three suites — no loop device, no sudo needed. Two image files are created and cleaned up automatically under `/var/tmp/`. For the larger CSV-driven integration suite see [Section 2](#2-csv-fault-injection-test-suite-no-hardware-needed).
+Runs **34 tests (2,420 assertions)** across four suites — no loop device, no sudo needed. Also supports AddressSanitizer and UndefinedBehaviorSanitizer:
 
-> **All test suites (`make run`, `make csv`) are host-only** — they use the Linux block driver and, for the CSV suite, `libxlsxwriter`. Neither can run on an MCU. See the [Embedded Porting Guide](embedded-porting.md#testing-on-mcu) for MCU testing strategy.
+```bash
+make -C tests clean all run CC="gcc -fsanitize=address,undefined -fno-omit-frame-pointer"
+```
+
+Two image files are created and cleaned up automatically under `/var/tmp/`. For the larger CSV-driven integration suite see [Section 2](#2-csv-fault-injection-test-suite-no-hardware-needed), and for full emulated STM32F4 bare-metal + Zephyr + Studio + power-loss testing see [Section 8](#8-renode-bare-metal-zephyr-power-loss--studio-acceptance-suite).
 
 | Suite | File | Count | Covers |
 |---|---|---|---|
 | CRC | `test_crc.c` | 5 | `zinf_crc32()` correctness and bit sensitivity |
 | Storage | `test_storage.c` | 8 | Write/read round-trip, message log, metadata versioning, wraparound |
 | Fault | `test_fault.c` | 15 | Bitflip recovery, torn write, majority voting, **blacklist**, **health-check**, **recover**, **scrub** |
+| Durable v5 & Async | `test_durable_async.c` | 6 | Non-destructive open/format, alternating checkpoints & range checks, **20-case volatile/torn/sync power-loss matrix**, async queue saturation/flush isolation/storage-full, mock SPI SD CSD & shared bus, 4-thread pthread producer/worker concurrency |
 
 ### Fault test breakdown
 
@@ -146,3 +151,32 @@ At least 3 researchers must participate. Each reads measurement data from a ZINF
 
 ### Developers
 At least 3 developers must participate. Each integrates ZINF into a predefined reference project from scratch.
+
+---
+
+## 8. Renode Bare-Metal, Zephyr, Power-Loss & Studio Acceptance Suite
+
+```bash
+python3 tests/renode/run_acceptance.py
+```
+
+Exercises real compiled ARM Cortex-M4 ELF binaries on an emulated `STM32F4` Discovery platform (`tests/renode/stm32f4_zinf.repl`) with a shared SPI1 bus (`PA4` → SD card, `PC4` → companion SPI sensor), paired directly with ZINF Studio's Rust export engine:
+
+1. **Non-destructive open verification:** Opens a pre-populated non-ZINF image (`rc=7`) and a damaged Format v5 image (`rc=8`) in Renode and verifies byte-for-byte identical SHA256 hashes before and after.
+2. **Bare-metal → Zephyr RTOS persistent handoff → Studio dual CSV export:**
+   - Bare-metal STM32F4 firmware (Session 1) formats the SD card, exchanges frames with the shared-bus SPI sensor (`5AC3/5AC3`), tests queue saturation, flush isolation, and NVIC `EXTI0` IRQ submission, and commits 7 interleaved `env_t`/`imu_t` records with `boot_ms`, `utc_ms`, `boot_us`, `utc_us`, and absent timestamps plus an all-zero reading.
+   - Upstream Zephyr RTOS v4.0.0 (`examples/zephyr_app`) boots on the same persistent SD image (Session 2), spawns two concurrent producer threads sharing SPI1 with the companion sensor while a background worker drains I/O, and appends 8 mixed records.
+   - Studio exports both **Combined** and **Per-Type** CSV layouts and verifies all 15 rows, fields, global `seq` numbers (`0..14`), timestamps, and boot sessions (`1` vs `2`).
+3. **Three-stage Renode power-loss interruption & recovery:** Cuts power inside Renode during (a) mirrored data writes (`DATA_WRITE`), (b) Barrier 1 data sync (`SYNC_DATA`), and (c) torn checkpoint publication (`CKPT_TORN`), reboots, recovers via `zinf_open()`, appends a new batch in Session 2, and verifies exact Studio export with 0 corruption and 0 gaps.
+
+---
+
+## 9. ZINF Studio Rust & Frontend Tests
+
+```bash
+# Rust export & FFI integration tests (counted, legacy v4, mixed types, dual CSV layouts)
+cd zinf-studio/src-tauri && cargo test --lib
+
+# Svelte 5 type check & Vite production bundle
+cd zinf-studio && bun run check && bun run build
+```

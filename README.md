@@ -1,94 +1,136 @@
 # ZINF — Minimalist filesystem for IoT and embedded systems
 
-ZINF (Zinf Is Not FAT) is a lightweight, RAID-mirrored data logging library designed for IoT and embedded systems where data integrity and resource efficiency are paramount.
+ZINF (Zinf Is Not FAT) is a lightweight, RAID-mirrored, power-loss-durable data logging library for bare-metal microcontrollers, Zephyr RTOS, and Linux systems.
 
 ## Key Features
-- **RAID-1 Mirroring:** Dual on-disk copies for single-failure tolerance.
-- **CRC32 Integrity:** Every sector is checksummed for error detection.
-- **Pluggable Drivers:** Easy porting to SD cards (SPI), EEPROMs, or custom block devices.
-- **Low-RAM Footprint:** Designed for microcontrollers (Cortex-M, RP2350, etc.).
-- **ZINF Studio:** Modern GUI for data extraction, configuration, and SDK generation.
+- **Format v5 Power-Loss Durability:** Alternating CRC32-protected checkpoint sectors (`Slot A` ↔ `Slot B`) with two-barrier write-ahead commits (`sync` data → write checkpoint → `sync` checkpoint).
+- **Non-Destructive Open & Explicit Format:** `zinf_open()` never writes to media; non-ZINF, corrupted, and legacy Format v4 cards remain bit-for-bit untouched. Creating a log requires an explicit `zinf_format()`.
+- **Fixed-Workspace Async Logger:** Zero `malloc`, bounded ISR-safe `zinf_submit()`, separate RAM acceptance vs. durable completion, flush boundary isolation, bare-metal single-step `zinf_process()`, and a multi-threaded Zephyr worker.
+- **Mixed Record Types & Optional Timestamps:** Single external `zinf.yaml` schema supporting multiple typed structs, UTC or boot-relative timestamps in milliseconds or microseconds, and boot-session tracking across restarts.
+- **RAID-1 Mirroring & CRC32 Integrity:** Configurable mirror count (default 3) with per-sector CRC32, majority voting, and explicit `zinf_scrub()` repair.
+- **One-Line Integration & Shared-SPI Drivers:** `add_subdirectory(zinf)` (CMake), `include zinf/zinf.mk` (Make), and `ZEPHYR_EXTRA_MODULES` (Zephyr RTOS), with pin-configurable shared-SPI drivers for **STM32F4**, **RP2350**, **Raspberry Pi 4** (`spidev` + GPIO CS), **Zephyr SPI**, plus a hardened Linux block driver (loopback, RPi4 `mmcblk`, SATA/NVMe SSDs with 4Kn alignment & `fsync`).
+- **ZINF Studio:** Desktop GUI for read-only Format v5 & legacy v4 data extraction (**Combined** and **Per-Type** CSV layouts), YAML schema editing, and SDK generation.
 
 ---
 
-## 1. ZINF Studio Installation
+## 1. One-Line Embedded Integration
 
-ZINF Studio is a cross-platform (Tauri-based) desktop application for researchers and developers. It allows for "zero-code" data extraction and hardware configuration.
+Symlink or vendor a checkout of ZINF at `zinf/` in your project:
+
+### CMake (`CMakeLists.txt`)
+```cmake
+set(ZINF_YAML   "${CMAKE_CURRENT_SOURCE_DIR}/my_schema.yaml")
+set(ZINF_DRIVER "stm32f4")   # sd | stm32f4 | rp2350 | rpi4 | linux | ram | none
+add_subdirectory(zinf)
+target_link_libraries(my_app PRIVATE zinf)
+```
+
+### GNU Make (`Makefile`)
+```makefile
+ZINF_DRIVER := stm32f4
+ZINF_YAML   := my_schema.yaml
+include zinf/zinf.mk
+```
+
+### Zephyr RTOS (`CMakeLists.txt` + `prj.conf`)
+```cmake
+list(APPEND ZEPHYR_EXTRA_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/zinf")
+```
+```ini
+CONFIG_ZINF=y
+CONFIG_ZINF_SD_SPI=y
+CONFIG_ZINF_ASYNC_WORKER=y
+CONFIG_ZINF_YAML_PATH="${CMAKE_CURRENT_SOURCE_DIR}/my_schema.yaml"
+```
+
+### Minimal Firmware Usage (Bare-Metal Async)
+```c
+#include "zinf.h"
+#include "stm32f4_spi_sd.h"
+
+static uint8_t g_workspace[1024];
+static zinf_logger_t g_logger;
+static zinf_ctx_t g_ctx;
+static zinf_stm32f4_spi_bus_t g_spi_bus;
+
+void setup_and_log(void) {
+    /* 1. Initialize pin-configurable SPI SD driver */
+    zinf_stm32f4_sd_init(&g_spi_bus, &my_spi_cfg);
+
+    /* 2. Probe SD capacity (CMD9) and open existing Format v5 volume non-destructively */
+    g_ctx.driver = &sd_driver;
+    setup_storage(&g_ctx);
+    uint8_t rc = zinf_open(&g_ctx);
+    if (rc == STORAGE_ERR_INVALID_FORMAT) {
+        /* Explicit format only on fresh/disposable media */
+        rc = zinf_format(&g_ctx);
+    }
+
+    /* 3. Initialize fixed-workspace async logger */
+    zinf_logger_cfg_t cfg = {
+        .ctx            = &g_ctx,
+        .workspace      = g_workspace,
+        .workspace_size = sizeof(g_workspace),
+        .on_complete    = my_on_complete,
+    };
+    zinf_logger_init(&g_logger, &cfg);
+
+    /* 4. Nonblocking submit (safe in ISRs/threads) + main-loop progress */
+    uint8_t wire[ZINF_TYPE_ENV_T_WIRE_SIZE];
+    env_t_to_wire(wire, &sample);
+    zinf_timestamp_t ts = { .time_base = ZINF_TIME_BOOT_MS, .value = uptime_ms() };
+    zinf_submit(&g_logger, ZINF_TYPE_ENV_T_ID, wire, sizeof(wire), &ts, NULL);
+
+    while (zinf_has_work(&g_logger)) {
+        zinf_process(&g_logger); /* at most 1 sector write or 1 sync barrier */
+    }
+    zinf_close(&g_logger);       /* drains all accepted batches before power-off */
+}
+```
+
+See runnable examples in [examples/baremetal_make/](examples/baremetal_make/), [examples/baremetal_cmake/](examples/baremetal_cmake/), [examples/linux_block/](examples/linux_block/), and [examples/zephyr_app/](examples/zephyr_app/).
+
+---
+
+## 2. ZINF Studio Installation
+
+ZINF Studio is a cross-platform Tauri 2 + Svelte 5 desktop application for researchers and developers.
 
 ### Prerequisites
-- **Bun** (Fast JavaScript runtime, replaces Node/npm)
-- **Rust & Cargo** (Install via `rustup`)
+- **Bun** (JavaScript runtime)
+- **Rust & Cargo** (via `rustup`)
 - **Linux Build Tools & Tauri Dependencies**:
-  - **Fedora:** ```bash
+  - **Fedora:**
+    ```bash
     sudo dnf install webkit2gtk4.1-devel gtk3-devel glib2-devel librsvg2-devel openssl-devel libappindicator-gtk3-devel
     ```
-  - **Ubuntu/Debian:** *(See Tauri documentation for `apt` equivalents)*
+  - **Ubuntu/Debian:** `libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev`
 
 ### Build and Install
 
-**Important:** Do NOT run the build process as `root` (e.g., avoid `sudo make install-studio`). Doing so will assign your project files to the root user and break future builds. 
+**Important:** Do NOT run the build process as `root` (avoid `sudo make install-studio`).
 
-Run the following command from the repository root as your normal user:
 ```bash
-# Modern Linux distributions (like Fedora 40+) use FUSE 3, which can break AppImage bundling. 
-# The environment variable below safely bypasses this issue:
+# On Linux distributions using FUSE 3 (e.g. Fedora 40+):
 APPIMAGE_EXTRACT_AND_RUN=1 make install-studio
 ```
 
 ---
 
-## 2. C Library Integration
+## 3. Linux CLI & Testing
 
-To integrate ZINF into your embedded C project, follow these steps:
-
-### Files to Include
-Add these portable core files to your build system (Makefile, CMake, etc.):
-- `src/core/api/api.c`
-- `src/core/storage/storage.c`
-- `src/core/helper/helper.c`
-- `src/config/config.c` (Generated from `zinf.yaml`)
-- `src/drivers/sd/sd_driver.c` (If using SPI SD cards)
-
-### Include Paths
-Ensure your compiler can find the following directories:
 ```bash
--Isrc/core/api -Isrc/core/storage -Isrc/core/helper -Isrc/config -Isrc/drivers/sd
-```
+# Build Linux CLI & probe
+make -C src all probe
 
-### Driver Setup & Wiring
-Initialize the ZINF context and wire up your hardware driver in your `main()`:
+# Run host C test suite (2,420 assertions: CRC, Format v5, power-loss matrix, async, pthread, SPI mock)
+make -C tests clean all run
 
-```c
-#include "api.h"
-#include "config.h"
-#include "sd_driver.h"
+# Run Studio Rust integration tests (dual CSV layouts, mixed types, timestamps, sessions, legacy v4)
+cd zinf-studio/src-tauri && cargo test --lib
 
-// 1. Define the ZINF runtime context
-zinf_ctx_t zinf_ctx;
-
-void setup_zinf(void) {
-    // 2. Platform-specific SPI hardware init (e.g., Pico SDK)
-    my_spi_init();
-    
-    // 3. Bind SPI callbacks to the SD driver
-    sd_driver_init_spi(NULL, &my_spi_ops);
-    
-    // 4. Assign driver and init context
-    zinf_ctx.driver = &sd_driver;
-    zinf_ctx_init_defaults(&zinf_ctx);
-    
-    // 5. Hardware-level driver init (queries card size)
-    if (zinf_ctx.driver->init(zinf_ctx.driver) == DRIVER_OK) {
-        // 6. Compute RAID offset based on total sectors
-        uint64_t usable = zinf_ctx.driver->total_sectors - zinf_ctx.metadata_sectors;
-        zinf_ctx.mirror_offset = usable / zinf_ctx.mirror_count;
-        zinf_ctx.raid_offset = zinf_ctx.mirror_offset;
-        
-        // 7. Initialize storage (only if new or formatted)
-        setup_storage(&zinf_ctx);
-        init_log_sector(&zinf_ctx);
-    }
-}
+# Run Renode bare-metal -> Zephyr -> Studio + 3-stage power-loss acceptance suite
+python3 tests/renode/run_acceptance.py
 ```
 
 ---
@@ -97,22 +139,34 @@ void setup_zinf(void) {
 
 ```
 zinf/
+├── CMakeLists.txt      # One-line CMake integration (add_subdirectory)
+├── zinf.mk             # One-line GNU Make integration (include zinf/zinf.mk)
+├── zephyr/             # Zephyr RTOS module (Kconfig, CMakeLists.txt, zinf_zephyr.{h,c})
+├── examples/           # Bare-metal Make/CMake, Linux block, and Zephyr RTOS examples
 ├── src/
+│   ├── include/zinf.h  # Umbrella public header
 │   ├── core/
-│   │   ├── api/        # High-level Storage API
-│   │   ├── storage/    # RAID & Sector Engine
-│   │   └── helper/     # CRC32 & Driver Interface
-│   ├── drivers/        # Hardware Backends (SD, Linux, Mock)
-│   └── config/         # Codegen settings (from zinf.yaml)
-├── zinf-studio/        # Tauri Desktop Application
+│   │   ├── api/        # Lifecycle (format/open), sync writes/reads, scrub/recover
+│   │   ├── async/      # Fixed-workspace ISR/RTOS asynchronous durable logger
+│   │   ├── storage/    # Format v5 alternating checkpoints, 0x82 framing, RAID engine
+│   │   └── helper/     # CRC32 & driver_t interface
+│   ├── drivers/        # SD SPI core, targets (STM32F4/RP2350/RPi4), Linux 4Kn, RAM mock
+│   └── config/         # Generated config.h / config.c (from zinf.yaml)
+├── zinf-studio/        # Tauri 2 + Svelte 5 desktop application
 ├── tools/              # udev rules, zinf_gen.py, zinf-probe
-├── tests/              # Comprehensive Unit & Fault Tests
-└── docs/               # Technical Documentation
+├── tests/              # Unit, durability, power-loss, async, pthread & Renode E2E tests
+└── docs/               # Technical documentation & backlog
 ```
 
 ## Documentation
-For detailed guides on benchmarking, fault injection, and porting, see the [docs/](docs/) directory:
+- [Documentation Index](docs/index.md)
+- [Getting Started](docs/getting-started.md)
 - [Architecture](docs/architecture.md)
 - [API Reference](docs/api-reference.md)
-- [Embedded Porting Guide](docs/embedded-porting.md)
-- [Benchmarking](docs/benchmarking.md)
+- [Data Formats (v5 & Legacy v4)](docs/data-formats.md)
+- [Drivers](docs/drivers.md)
+- [Embedded Porting & Integration Guide](docs/embedded-porting.md)
+- [ZINF Studio Guide](docs/studio-usage.md)
+- [Developer Guide](docs/developer-guide.md)
+- [Testing Overview](docs/testing/test.md)
+- [Backlog & Work Log](docs/backlog.md)

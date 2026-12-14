@@ -1,315 +1,211 @@
 ---
 id: embedded-porting
-title: Embedded Porting Guide
+title: Embedded Porting & Integration Guide
 sidebar_label: Embedded Porting
 sidebar_position: 8
-description: SPI wiring, CMakeLists.txt, and first-boot initialization for RP2350/Pico.
+description: One-line CMake, Make, and Zephyr integration, pin-configurable drivers, shared SPI buses, and bare-metal/RTOS examples.
 ---
 
-# Embedded Porting Guide
+# Embedded Porting & Integration Guide
 
-This guide covers compiling ZINF for a microcontroller, wiring the SD card driver to platform SPI, and first-boot initialization. The RP2350 (Raspberry Pi Pico 2) with a SPI-mode SD card is used as the concrete example throughout, but the approach applies to any Cortex-M target.
+ZINF is designed to drop into a bare-metal or Zephyr firmware project via **one symlink** (or git submodule) to a ZINF checkout and **one build-file line**, without manually listing ZINF source files or include paths.
 
-> **Production history:** ZINF's first real-world deployment used an **ATSAMD21G18AU** (ARM Cortex-M0+) on the Mimike-II Rev-I CanSat (Juhász Jenő Szakkollégium CosMIK, 2025). The RP2350 became the primary reference target in later development. The portable core compiled unchanged for both MCUs.
-
----
-
-## Portable Core
-
-The ZINF codebase is split into a portable core and Linux-specific tooling. Only the portable core is compiled into an MCU firmware image.
-
-| Path | MCU build | Notes |
-|---|---|---|
-| `src/config/` | **Include** | Generated from `zinf.yaml`; no OS dependencies |
-| `src/core/api/` | **Include** | Pure C11 |
-| `src/core/storage/` | **Include** | Pure C11 |
-| `src/core/helper/` | **Include** | CRC32 lookup table; uses only `memcpy`, `memset`, `memcmp` |
-| `src/drivers/sd/` | **Include** | SPI-mode SD/SDHC/SDXC; platform callbacks supplied by you |
-| `src/platform/platform_embedded.c` | **Include** | Defines `zinf_ctx` and wires `sd_driver` |
-| `src/drivers/linux/` | **Exclude** | `O_DIRECT`, POSIX file I/O |
-| `src/platform/platform_linux.c` | **Exclude** | Linux-specific |
-| `src/apps/zinf_main.c` | **Exclude** | Linux CLI |
-| `tests/` | **Exclude** | Uses Linux driver and `libxlsxwriter` |
-
-**Minimum C standard:** C11.
-
-**Required stdlib symbols:** `memcpy`, `memset`, `memcmp`, `<stdint.h>`, `<stdbool.h>`, `<string.h>`, `<stddef.h>`. All are available in every Cortex-M toolchain's bundled libc (newlib, picolibc, etc.).
-
-**`uint64_t` LBA fields:** Work correctly on 32-bit Cortex-M (two 32-bit registers). On 8-bit targets they are emulated in software; functionally correct but slow — consider keeping sector counts within 32 bits if flash is small.
+> **Production & verification history:** ZINF's first deployment ran on an **ATSAMD21G18AU** (ARM Cortex-M0+) aboard the Mimike-II Rev-I CanSat (2025). Format v5 and the fixed-workspace async logger are verified end-to-end on ARM Cortex-M4 (`STM32F4`) across both bare-metal and Zephyr RTOS v4.0.0 in Renode with a shared SPI bus and power-loss interruption recovery.
 
 ---
 
-## Cross-Compilation (bare-metal example)
+## 1. One-Line Integration
+
+First, link or vendor a ZINF checkout inside your firmware repository:
 
 ```bash
-arm-none-eabi-gcc -std=c11 -O2 -mcpu=cortex-m33 -mthumb \
-    -Isrc/config \
-    -Isrc/core \
-    -Isrc/core/api \
-    -Isrc/core/storage \
-    -Isrc/core/helper \
-    -Isrc/platform \
-    -Isrc/drivers \
-    -Isrc/drivers/sd \
-    src/config/config.c \
-    src/core/api/api.c \
-    src/core/storage/storage.c \
-    src/core/helper/helper.c \
-    src/drivers/sd/sd_driver.c \
-    src/platform/platform_embedded.c \
-    your_app/main.c \
-    your_app/platform_rp2350.c \
-    -o firmware.elf
+ln -s /path/to/zinf zinf
 ```
 
-With the Pico SDK, add the ZINF sources to a CMake library instead (see [RP2350 / Pico SDK](#rp2350--pico-sdk)).
-
----
-
-## RP2350 / Pico SDK
-
-### 1. CMakeLists.txt
+### Option A — CMake (`CMakeLists.txt`)
 
 ```cmake
-# In your project's CMakeLists.txt
+set(ZINF_YAML   "${CMAKE_CURRENT_SOURCE_DIR}/my_schema.yaml")
+set(ZINF_DRIVER "stm32f4")   # sd | stm32f4 | rp2350 | rpi4 | linux | ram | none
+add_subdirectory(zinf)
 
-add_library(zinf STATIC
-    ${ZINF_DIR}/src/config/config.c
-    ${ZINF_DIR}/src/core/api/api.c
-    ${ZINF_DIR}/src/core/storage/storage.c
-    ${ZINF_DIR}/src/core/helper/helper.c
-    ${ZINF_DIR}/src/drivers/sd/sd_driver.c
-    ${ZINF_DIR}/src/platform/platform_embedded.c
-)
-
-target_include_directories(zinf PUBLIC
-    ${ZINF_DIR}/src/config
-    ${ZINF_DIR}/src/core
-    ${ZINF_DIR}/src/core/api
-    ${ZINF_DIR}/src/core/storage
-    ${ZINF_DIR}/src/core/helper
-    ${ZINF_DIR}/src/platform
-    ${ZINF_DIR}/src/drivers
-    ${ZINF_DIR}/src/drivers/sd
-)
-
-target_link_libraries(your_target zinf hardware_spi hardware_gpio)
+target_link_libraries(my_firmware PRIVATE zinf)
 ```
 
-### 2. `platform_rp2350.c`
+Setting `ZINF_YAML` automatically runs `tools/zinf_gen.py` into the build directory (`${CMAKE_CURRENT_BINARY_DIR}/zinf_config`) without modifying the ZINF checkout. You can also link explicit library targets directly (`zinf::core`, `zinf::sd`, `zinf::stm32f4`, `zinf::rp2350`, `zinf::rpi4_spi`, `zinf::linux`, `zinf::ram`).
 
-Create this file in your application directory. It provides the four SPI callbacks and wires up `zinf_ctx`.
+See complete working examples in [examples/baremetal_cmake/](../examples/baremetal_cmake/).
 
-```c
-#include "pico/stdlib.h"
-#include "hardware/spi.h"
-#include "hardware/gpio.h"
+### Option B — GNU Make (`Makefile`)
 
-#include "config.h"
-#include "sd_driver.h"
-#include "api.h"
-
-/* RP2350 SPI pin assignments — adjust to your wiring */
-#define SD_SPI_PORT   spi0
-#define SD_PIN_MISO   16
-#define SD_PIN_CS     17
-#define SD_PIN_SCK    18
-#define SD_PIN_MOSI   19
-
-/* -----------------------------------------------------------------------
-   sd_spi_ops_t callbacks
-   ----------------------------------------------------------------------- */
-
-static void rp2350_cs_set(spi_handle_t h, int active) {
-    (void)h;
-    gpio_put(SD_PIN_CS, active ? 0 : 1);   /* active-low chip-select */
-}
-
-static uint8_t rp2350_xfer(spi_handle_t h, uint8_t tx) {
-    (void)h;
-    uint8_t rx = 0;
-    spi_write_read_blocking(SD_SPI_PORT, &tx, &rx, 1);
-    return rx;
-}
-
-static void rp2350_tx_buf(spi_handle_t h, const uint8_t *buf, size_t len) {
-    (void)h;
-    spi_write_blocking(SD_SPI_PORT, buf, len);
-}
-
-static void rp2350_rx_buf(spi_handle_t h, uint8_t *buf, size_t len) {
-    (void)h;
-    /* Send 0xFF dummy bytes while receiving */
-    spi_read_blocking(SD_SPI_PORT, 0xFF, buf, len);
-}
-
-static const sd_spi_ops_t rp2350_sd_ops = {
-    .cs_set  = rp2350_cs_set,
-    .xfer    = rp2350_xfer,
-    .tx_buf  = rp2350_tx_buf,
-    .rx_buf  = rp2350_rx_buf,
-};
-
-/* -----------------------------------------------------------------------
-   zinf_ctx — defined here for this platform
-   ----------------------------------------------------------------------- */
-
-extern driver_t sd_driver;
-
-static zinf_ctx_t g_zinf_ctx = {
-    .driver           = NULL,
-    .sector_size      = SECTOR_SIZE,
-    .mirror_count     = (uint8_t)RAID_MIRRORS,
-    .metadata_sectors = 2,
-    .mirror_offset    = 0,
-    .log_sector       = 0,
-    .raid_offset      = 0,
-};
-
-zinf_ctx_t *zinf_ctx = &g_zinf_ctx;
-
-/* -----------------------------------------------------------------------
-   Public init — call from main() before any ZINF API
-   ----------------------------------------------------------------------- */
-
-void zinf_platform_init(void) {
-    /* Configure SPI peripheral */
-    spi_init(SD_SPI_PORT, 400 * 1000);          /* 400 kHz for init */
-    gpio_set_function(SD_PIN_MISO, GPIO_FUNC_SPI);
-    gpio_set_function(SD_PIN_SCK,  GPIO_FUNC_SPI);
-    gpio_set_function(SD_PIN_MOSI, GPIO_FUNC_SPI);
-    gpio_init(SD_PIN_CS);
-    gpio_set_dir(SD_PIN_CS, GPIO_OUT);
-    gpio_put(SD_PIN_CS, 1);
-
-    /* Wire the SD driver */
-    sd_driver_init_spi(NULL, &rp2350_sd_ops);   /* handle unused — NULL is fine */
-    zinf_ctx->driver = &sd_driver;
-}
+```makefile
+ZINF_DRIVER := stm32f4
+ZINF_YAML   := my_schema.yaml
+include zinf/zinf.mk
 ```
 
-> **SPI clock speed:** The SD card initialization sequence requires ≤ 400 kHz. After `sd_init()` returns `DRIVER_OK`, raise the clock to the maximum your wiring supports (typically 25 MHz for SD, up to 50 MHz for SDHC).
->
-> ```c
-> spi_set_baudrate(SD_SPI_PORT, 25 * 1000 * 1000);
-> ```
+`zinf.mk` automatically generates `config.h`/`config.c` into `build/zinf_config` when `ZINF_YAML` is set, appends `ZINF_SRCS` to `SRCS`, and appends `ZINF_INCLUDES` to `CFLAGS` (set `ZINF_MANUAL := 1` if you prefer referencing `$(ZINF_SRCS)` and `$(ZINF_CFLAGS)` yourself).
+
+See complete working examples in [examples/baremetal_make/](../examples/baremetal_make/) and [examples/linux_block/](../examples/linux_block/).
+
+### Option C — Zephyr RTOS Module
+
+Point Zephyr at the ZINF checkout (which provides `zephyr/module.yml`, `zephyr/Kconfig`, and `zephyr/CMakeLists.txt`) with one line in your application's `CMakeLists.txt` (before `find_package(Zephyr)`):
+
+```cmake
+list(APPEND ZEPHYR_EXTRA_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/zinf")
+```
+
+Enable ZINF and your schema in `prj.conf`:
+
+```ini
+CONFIG_SPI=y
+CONFIG_GPIO=y
+CONFIG_ZINF=y
+CONFIG_ZINF_SD_SPI=y
+CONFIG_ZINF_ASYNC_WORKER=y
+CONFIG_ZINF_YAML_PATH="${CMAKE_CURRENT_SOURCE_DIR}/my_schema.yaml"
+CONFIG_ZINF_WORKER_STACK_SIZE=2048
+CONFIG_ZINF_WORKER_PRIORITY=7
+# On STM32 targets using manual GPIO chip-select for SD cards:
+CONFIG_SPI_STM32_USE_HW_SS=n
+```
+
+See the complete multi-threaded, shared-SPI-bus Zephyr application in [examples/zephyr_app/](../examples/zephyr_app/).
 
 ---
 
-## First-Boot Initialization
+## 2. Bare-Metal Execution Model (Option A: Nonblocking Submit + Main-Loop `zinf_process`)
+
+In bare-metal firmware, ISRs or sensor callbacks submit measurements without blocking, and the main loop drives storage I/O one bounded step at a time:
 
 ```c
-#include "api.h"
-#include "config.h"
+#include "zinf.h"
+#include "stm32f4_spi_sd.h"
+
+static uint8_t g_workspace[1024];  /* Application chooses RAM budget */
+static zinf_logger_t g_logger;
+static zinf_stm32f4_spi_bus_t g_spi_bus;
+
+/* Short IRQ-masking hooks if ISRs call zinf_submit() */
+static uint32_t my_irq_lock(void *c)   { (void)c; uint32_t k = __get_PRIMASK(); __disable_irq(); return k; }
+static void     my_irq_unlock(void *c, uint32_t k) { (void)c; __set_PRIMASK(k); }
+
+static void on_batch_done(const zinf_batch_result_t *res, void *user) {
+    (void)user;
+    if (res->state == ZINF_BATCH_COMMITTED) {
+        /* Durable through Barrier 2 */
+    } else if (res->status == STORAGE_ERR_FULL) {
+        /* Medium full — existing committed data is intact */
+    }
+}
+
+void my_sensor_isr(void) {
+    imu_t s = { .ax = 11, .ay = 22, .az = 983, .status = 3 };
+    uint8_t wire[ZINF_TYPE_IMU_T_WIRE_SIZE];
+    imu_t_to_wire(wire, &s);
+
+    zinf_timestamp_t ts = { .time_base = ZINF_TIME_BOOT_MS, .value = get_uptime_ms() };
+    (void)zinf_submit(&g_logger, ZINF_TYPE_IMU_T_ID, wire, sizeof(wire), &ts, NULL);
+}
 
 int main(void) {
-    /* 1. Initialize the SPI peripheral and wire the SD driver */
-    zinf_platform_init();
+    /* 1. Initialize pin-configurable SPI SD driver */
+    zinf_stm32f4_spi_cfg_t spi_cfg = {
+        .spi_base     = ZINF_STM32F4_SPI1_BASE,
+        .apb_clock_hz = 16000000u,
+        .spi_af       = 5u,
+        .sck_port     = ZINF_STM32F4_GPIOA, .sck_pin  = 5u,
+        .miso_port    = ZINF_STM32F4_GPIOA, .miso_pin = 6u,
+        .mosi_port    = ZINF_STM32F4_GPIOA, .mosi_pin = 7u,
+        .cs_port      = ZINF_STM32F4_GPIOA, .cs_pin   = 4u,
+    };
+    zinf_stm32f4_sd_init(&g_spi_bus, &spi_cfg);
 
-    /* 2. Open the device and query its size */
-    if (zinf_ctx->driver->init(zinf_ctx->driver) != DRIVER_OK) {
-        /* SD card not detected or initialization failed — halt or retry */
-        for (;;) tight_loop_contents();
+    /* 2. Probe card capacity (CMD9 CSD) & open existing Format v5 log non-destructively */
+    zinf_ctx_t ctx = { 0 };
+    ctx.driver = &sd_driver;
+    if (setup_storage(&ctx) != STORAGE_OK) { /* handle card init error */ }
+
+    uint8_t rc = zinf_open(&ctx);
+    if (rc == STORAGE_ERR_INVALID_FORMAT) {
+        /* Explicit format required on fresh/disposable media only! */
+        rc = zinf_format(&ctx);
     }
+    if (rc != STORAGE_OK) { /* do NOT overwrite corrupt or legacy media implicitly */ }
 
-    /* 3. Compute mirror_offset from actual card capacity */
-    uint64_t usable = zinf_ctx->driver->total_sectors
-                      - (uint64_t)zinf_ctx->metadata_sectors;
-    zinf_ctx->mirror_offset = usable / zinf_ctx->mirror_count;
-    zinf_ctx->raid_offset   = zinf_ctx->mirror_offset;
+    /* 3. Start fixed-workspace async logger */
+    zinf_logger_cfg_t lcfg = {
+        .ctx            = &ctx,
+        .workspace      = g_workspace,
+        .workspace_size = sizeof(g_workspace),
+        .on_complete    = on_batch_done,
+        .lock_ops       = { .irq_lock = my_irq_lock, .irq_unlock = my_irq_unlock },
+    };
+    zinf_logger_init(&g_logger, &lcfg);
 
-    /* 4. Initialize storage — only needed on first boot or after format.
-          If the card was pre-formatted from the host (zinf_cli -d /dev/sdX),
-          skip steps 4 and 5. */
-    if (setup_storage(zinf_ctx) != STORAGE_OK) {
-        /* write failed — check wiring and card type */
-        for (;;) tight_loop_contents();
+    /* 4. Main loop: process at most 1 sector write or 1 sync barrier per iteration */
+    for (;;) {
+        if (zinf_has_work(&g_logger)) {
+            zinf_process(&g_logger);
+        }
+        /* Periodic flush or shutdown trigger */
+        if (shutdown_requested()) {
+            zinf_close(&g_logger); /* drains all accepted batches before power-off/card removal */
+            break;
+        }
     }
-
-    /* 5. Initialize the message log */
-    if (init_log_sector(zinf_ctx) != STORAGE_OK) {
-        for (;;) tight_loop_contents();
-    }
-
-    /* 6. (Optional) Rebuild the bad-sector blacklist */
-    uint64_t last = 0;
-    get_last_sector(zinf_ctx, &last);
-    if (last > 0) {
-        zinf_scrub_report_t report;
-        zinf_scrub(zinf_ctx, 1u, last, &report);
-        /* report.unrecoverable > 0 → some data is permanently lost */
-    }
-
-    /* Storage is ready — start writing sensor data */
-    sensor_t s = { .temp = 23.5f, .humidity = 61.0f };
-    raid_sensor_values(zinf_ctx, &s, 1);
-
-    for (;;) tight_loop_contents();
 }
 ```
-
-**Pre-formatted cards:** If you ran `sudo zinf format /dev/sdb` on your Linux machine before inserting the card, skip steps 4 and 5 — the metadata is already in place. The MCU can start writing immediately after steps 1–3.
 
 ---
 
-## EEPROM
+## 3. Multi-Threaded Zephyr Execution Model
 
-No EEPROM driver is currently included. To add one:
+With `CONFIG_ZINF_SD_SPI=y` and `CONFIG_ZINF_ASYNC_WORKER=y`, Zephyr runs a background worker thread and synchronizes the shared SPI bus with a `k_mutex`:
 
-1. Create `src/drivers/eeprom/eeprom_driver.c` (and `.h`).
-2. Copy `src/drivers/embedded/embedded_driver.c` as a starting point — it is a compilable stub with all functions returning errors.
-3. Implement `init`, `read_block`, and `write_block` for your EEPROM's page protocol (I2C or SPI). Each "block" is 512 bytes (`SECTOR_SIZE`); your implementation must handle page-boundary splits internally if the EEPROM's native page size is smaller.
-4. Create `src/platform/platform_eeprom.c` following the same pattern as `platform_embedded.c`.
-5. Add the new sources to your CMakeLists.txt instead of `sd_driver.c` and `platform_embedded.c`.
+```c
+#include "zinf_zephyr.h"
 
-The rest of the ZINF codebase (API, storage engine, CRC) requires no changes — the `driver_t` interface is the only coupling.
+static uint8_t g_workspace[2048];
+static struct k_mutex g_spi_bus_mutex;
+static zinf_zephyr_sd_bus_t g_sd_bus;
+static zinf_zephyr_logger_t g_zlog;
+
+/* In main(): */
+k_mutex_init(&g_spi_bus_mutex);
+ZINF_ZEPHYR_SD_INIT_DT_CS(&g_sd_bus, DT_NODELABEL(spi1), &g_sd_cs, 4000000u, &g_spi_bus_mutex);
+
+zinf_ctx_t ctx = { .driver = &sd_driver };
+setup_storage(&ctx);
+zinf_open(&ctx);
+
+zinf_zephyr_logger_init(&g_zlog, &ctx, g_workspace, sizeof(g_workspace), on_complete, NULL);
+
+/* Multiple producer threads and ISRs can now concurrently call: */
+zinf_submit(&g_zlog.logger, ZINF_TYPE_ENV_T_ID, wire, sizeof(wire), &ts, NULL);
+zinf_zephyr_spi_transfer_sensor(&g_sd_bus, &g_sensor_cs, tx, rx, sizeof(tx));
+
+/* Orderly shutdown before reboot or card removal: */
+zinf_zephyr_logger_close(&g_zlog);
+```
 
 ---
 
-## Testing on MCU
+## 4. Target-Specific Notes
 
-All tests in `tests/` are **host-only** — they use the Linux driver (`O_DIRECT`, POSIX file I/O) and, for the CSV suite, `libxlsxwriter`. Neither can run on an MCU.
+- **STM32F4:** Uses `zinf_stm32f4_sd_init()` (zero HAL dependencies) or Zephyr `stm32f4_disco` with `CONFIG_SPI_STM32_USE_HW_SS=n` when driving CS via GPIO.
+- **RP2350 (Pico SDK):** Link `zinf::rp2350` together with `hardware_spi` and `hardware_gpio`, and call `zinf_rp2350_sd_init(&bus, &cfg)`.
+- **Raspberry Pi 4:**
+  - For an SD card wired to SPI header pins (`spidev` + GPIO CS), link `zinf::rpi4_spi` and call `zinf_rpi4_sd_init(&bus, &cfg)`.
+  - For block devices (`/dev/mmcblk*`, USB drives, loopback `/dev/loop*`, SATA/NVMe SSDs), link `zinf::linux` and use `linux_driver` / `linux_driver_init_instance()`.
+- **Media Replacement & Power Loss:** Always call `zinf_close()` before removing a card. Unexpected power loss during writes or checkpoint updates leaves all previously acknowledged batches intact in Format v5; call `zinf_open()` on restart to resume seamlessly in a new `boot_session`.
 
-### Recommended strategy
+---
 
-**Step 1 — Validate on host first.**  
-Run the full unit suite on your development machine before touching the MCU:
+## 5. Verification in Renode
 
-```bash
-cd tests && make -B run    # 28 tests, no hardware needed
-make csv                   # 172 fault scenarios, validates the full RAID/recovery stack
-```
-
-The test suite runs against the same `api.c`, `storage.c`, and `helper.c` that will be compiled into your firmware. If they pass on the host, the logic is correct.
-
-**Step 2 — Minimal UART runner on target.**  
-The portable core compiles unchanged for the MCU. A minimal target test runner needs only a `uart_putchar()` and replaces `printf` with character-by-character output:
-
-```c
-/* Minimal assert helper — no stdlib printf needed */
-static void test_report(const char *name, int pass) {
-    const char *status = pass ? "[OK] " : "[FAIL] ";
-    while (*status) uart_putchar(*status++);
-    while (*name)   uart_putchar(*name++);
-    uart_putchar('\r'); uart_putchar('\n');
-}
-
-/* Example test — write one sector and read it back */
-static void test_write_read_roundtrip(void) {
-    sensor_t s = { .temp = 23.5f, .humidity = 61.0f };
-    uint8_t rc = raid_sensor_values(zinf_ctx, &s, 1);
-    test_report("write_read_roundtrip", rc == STORAGE_OK);
-}
-```
-
-The assertions are simple comparisons against `STORAGE_OK` / `STORAGE_ERR_*` — the same constants used in the host tests.
-
-**Step 3 — Run scrub after each power cycle.**  
-Call `zinf_scrub()` at startup to detect and repair any corruption caused by unexpected power loss:
-
-```c
-zinf_scrub_report_t report;
-zinf_scrub(zinf_ctx, 1u, last_sector, &report);
-```
-
-See [API Reference — `zinf_scrub`](api-reference.md#zinf_scrub) for details.
+The repository includes an automated Renode + Studio acceptance and power-loss test suite in [tests/renode/](../tests/renode/) covering:
+1. Non-destructive `zinf_open()` against pre-populated non-ZINF and damaged Format v5 images (verified by byte-for-byte SHA256).
+2. Bare-metal STM32F4 firmware (with IRQ submission, shared SPI sensor, queue saturation, and flush isolation) → persistent SD handoff → multi-threaded Zephyr RTOS v4.0.0 append → ZINF Studio export verification in both Combined and Per-Type CSV layouts.
+3. Three-stage power-loss interruption in Renode (during data writes, data sync barrier, and torn checkpoint publication) followed by reboot, recovery, append, and Studio verification.

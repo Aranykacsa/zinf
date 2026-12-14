@@ -6,7 +6,7 @@ ZINF (Zinf Is Not FAT) is a minimalist, RAID-mirrored filesystem optimized for s
 ### Recent Achievements
 - **README Overhaul:** Refactored for clarity, including installation and integration guides.
 - **Studio Extraction Fix:** Optimized `extract_data` command in ZINF Studio. It now handles multiple records per sector (batching), streams data directly to CSV to prevent memory issues, and limits the UI preview to 1000 rows to prevent freezes.
-- **Project Renaming:** Officially transitioned to "ZINF – Minimalista fájlrendszer IoT és űripari környezetekhez".
+- **Project Renaming:** Officially transitioned to "ZINF – Minimalist filesystem for IoT and space applications".
 
 ### Architecture
 - **Core:** C11 portable library (API, Storage, Helper, Config).

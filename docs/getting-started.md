@@ -15,7 +15,7 @@ Research and data-acquisition systems must record large volumes of measurements 
 General-purpose filesystems (FAT32, ext4, LittleFS, SPIFFS) are unsuitable here for three reasons:
 
 - **Non-deterministic timing** — garbage collection and journaling introduce unpredictable write latencies that break real-time guarantees.
-- **Poor crash tolerance** — partial writes can leave metadata in an inconsistent state that requires expensive repair (`fsck`) or causes silent data loss.
+- **Crash tolerance** — Format v5 alternates between two CRC32-protected checkpoint sectors (`Slot A` ↔ `Slot B`) with two-barrier write-ahead commits, so sudden power loss never corrupts previously committed data or requires offline `fsck`.
 - **Unnecessary complexity** — directory trees, permission bits, and large metadata structures waste RAM and flash on microcontrollers.
 
 ZINF is designed around the opposite set of constraints: write latency is bounded by `mirror_count × T_sector_write`, every sector carries a CRC-32, and RAID-1 mirroring with majority voting makes single-sector bit-rot detectable and correctable without any offline repair step.
@@ -48,7 +48,7 @@ dd if=/dev/zero of=experiment.img bs=1M count=4
 zinf format experiment.img
 ```
 
-Both commands initialize ZINF metadata (magic header + RAID layout) in a single step.
+Both commands explicitly initialize Format v5 metadata (alternating checkpoints + RAID layout) in a single step. Opening an existing card with `zinf_open()` never writes to unformatted, damaged, or legacy Format v4 media — formatting always requires an explicit format call.
 
 ---
 
@@ -67,10 +67,10 @@ Output:
 Image          : /dev/sdb
 Sector size    : 512
 Payload size   : 507
-Mirrors        : 2
+Mirrors        : 3
 Total sectors  : 7744512
-Usable sectors : 7744510
-RAID offset    : 3872255
+Usable sectors : 7744508
+RAID offset    : 2581502
 ```
 
 ---
@@ -83,12 +83,12 @@ After `sudo make install`, inserting a ZINF-formatted SD card fires the udev rul
 # Read udev properties (works out of the box after install)
 udevadm info /dev/sdb | grep ID_FS
 # → ID_FS_TYPE=zinf
-# → ID_FS_VERSION=4
+# → ID_FS_VERSION=5
 
 # lsblk with udev properties
 lsblk --properties-by file,udev -f /dev/sdb
 # → NAME  FSTYPE  FSVER ...
-# → sdb   zinf    4
+# → sdb   zinf    5
 ```
 
 For standard `lsblk -f` and `blkid` recognition (patches the system libblkid — takes ~1 min, requires internet):
@@ -134,13 +134,13 @@ sudo zinf bench /dev/sdb > results.csv
 ```
 
 Outputs a CSV with throughput and latency columns for a range of payload sizes.
-See [Benchmarking](benchmarking.md) for details.
+See [Benchmarking](testing/benchmarking.md) for details.
 
 ---
 
-## Embedded (RP2350 / Pico)
+## Embedded (STM32F4, RP2350, Raspberry Pi 4, Zephyr RTOS)
 
-A card formatted with `zinf format` can be inserted directly into the MCU — the on-disk layout is identical. See [Embedded Porting Guide](embedded-porting.md) for SPI wiring, CMakeLists.txt, and first-boot initialization code.
+A card formatted with `zinf format` (Format v5) can be inserted directly into bare-metal or Zephyr firmware — the on-disk layout is identical. See the [Embedded Porting Guide](embedded-porting.md) for one-line CMake/Make/Zephyr integration, pin-configurable shared-SPI drivers, and asynchronous logging examples.
 
 ---
 
@@ -162,16 +162,16 @@ make
 dd if=/dev/zero of=test.img bs=1M count=8 status=none
 ./src/zinf format test.img
 
-# Confirm ZINF magic
+# Confirm ZINF Format v5 magic
 od -A x -t x1 test.img | head -1
-# → 000000 5a 49 4e 46 04 00 ...
+# → 000000 5a 49 4e 46 05 00 ...
 
 # Attach as loop device and verify detection
 sudo losetup -f --show test.img     # → /dev/loopN
 sudo udevadm trigger --action=add /dev/loopN && sudo udevadm settle
 udevadm info /dev/loopN | grep ID_FS
 # → ID_FS_TYPE=zinf
-# → ID_FS_VERSION=4
+# → ID_FS_VERSION=5
 
 # Cleanup
 sudo losetup -d /dev/loopN

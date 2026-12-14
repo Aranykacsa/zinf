@@ -3,7 +3,7 @@ id: architecture
 title: Architecture
 sidebar_label: Architecture
 sidebar_position: 3
-description: Layer design, RAID layout, storage efficiency, and data flows.
+description: Layer design, Format v5 durable commits, fixed-workspace async logger, RAID layout, and data flows.
 ---
 
 # Architecture
@@ -11,253 +11,140 @@ description: Layer design, RAID layout, storage efficiency, and data flows.
 ## System Overview
 
 ```
-┌──────────────────────────────────────────────────┐
-│                  Application                     │
-│         (zinf_main.c / user code)                │
-└───────────────────────┬──────────────────────────┘
-                        │ zinf_ctx_t *ctx
-┌───────────────────────▼──────────────────────────┐
-│                  API Layer                        │
-│   api.c / api.h                                  │
-│   init_log_sector(), raid_sensor_values(),        │
-│   save_msg(), read_sector(), write_sector(),      │
-│   raid_read(), get_last_sector()                  │
-└───────────────────────┬──────────────────────────┘
-                        │
-┌───────────────────────▼──────────────────────────┐
-│               Storage Engine                     │
-│   storage.c / storage.h                          │
-│   RAID mirroring, CRC32 stamping,                │
-│   log metadata management (format v4)            │
-└───────────┬───────────────────────┬──────────────┘
-            │                       │
-            ▼                       ▼
-┌─────────────────┐       ┌─────────────────────┐
-│  Helper / CRC   │       │   Config             │
-│  helper.c       │       │   config.c / .h      │
-│  zinf_crc32()   │       │   constants, codegen │
-└─────────────────┘       └─────────────────────┘
-                        │
-┌───────────────────────▼──────────────────────────┐
-│               Driver Interface                   │
-│   driver.h  (driver_t)                           │
-│   ctx->driver routes I/O to selected backend     │
-└───────────┬───────────────────────┬──────────────┘
-            │                       │
-            ▼                       ▼
-┌──────────────────┐  ┌──────────────────────────┐  ┌──────────────────┐
-│  Linux Driver    │  │  SD Card Driver          │  │  Mock Driver     │
-│  linux_driver.c  │  │  sd_driver.c             │  │  ram_driver.c    │
-│  O_DIRECT pread  │  │  SPI-mode SD/SDHC/SDXC   │  │  heap-backed     │
-│  /dev/loop0      │  │  (embedded targets)      │  │  (tests only)    │
-└──────────────────┘  └──────────────────────────┘  └──────────────────┘
-```
-
-## Layers
-
-### 1. Application Layer
-Entry point in `apps/zinf_main.c`. Handles CLI parsing, benchmark orchestration, and synthetic data generation. Allocates and initializes `zinf_ctx_t`, then calls into the API layer.
-
-### 2. API Layer (`core/api/`)
-Thin orchestration layer that:
-- Exposes typed write helpers (`raid_sensor_values`, `save_msg`)
-- Provides verified RAID read (`raid_read` with CRC check and majority voting)
-- Provides raw sector I/O (`read_sector`, `write_sector`)
-- Bridges between typed data structures and the byte-oriented storage engine
-
-All functions accept `zinf_ctx_t *ctx` as their first argument.
-
-### 3. Storage Engine (`core/storage/`)
-Core logic for:
-- **Log metadata management** — tracks the last-written sector LBA in a v4 metadata sector with 3 redundant copy slots and monotonic 16-bit version counters
-- **Sector construction** — assembles header + payload + CRC32 into a full sector
-- **RAID mirroring** — writes each sector to `mirror_count` physical locations separated by `mirror_offset` sectors
-
-### 4. Helper Layer (`core/helper/`)
-- **`helper.c`** — CRC32 implementation using a 256-entry lookup table (O(n), polynomial `0xEDB88320`)
-- **`driver.h`** — Defines the `driver_t` interface all drivers must implement
-
-### 5. Configuration (`config/`)
-Generated from `zinf.yaml` by `tools/zinf_gen.py`. Provides compile-time constants, the `sensor_t` struct, serialization functions (`sensor_t_to_wire`), and `zinf_ctx_t`. No global mutable state — all runtime state is in `zinf_ctx_t`.
-
-### 6. Driver Layer (`drivers/`)
-Platform-specific block I/O. The `driver` field in `zinf_ctx_t` routes all reads/writes to the correct backend. This separation is a deliberate design boundary: the logical layer (addressing, RAID, CRC) never touches hardware directly — it only calls the three-function `driver_t` interface (`init`, `read_block`, `write_block`). Porting ZINF to a new target means implementing those three functions; nothing else changes.
-
-| Driver | Path | Use |
-|---|---|---|
-| `linux_driver` | `drivers/linux/` | Host development, CI, benchmark (`O_DIRECT` pread/pwrite) |
-| `sd_driver` | `drivers/sd/` | Embedded MCU targets (SPI-mode SD/SDHC/SDXC) |
-| `ram_driver` | `drivers/mock/` | Unit tests and fuzz engine (malloc'd heap, fault-injectable) |
-| stub | `drivers/embedded/` | Starting template — all functions return errors |
-
-### 7. Platform Selection (`platform/`)
-Each platform file defines the global `zinf_ctx` pointer and wires up the driver. Only one platform file is compiled per build target.
-
-| File | Driver wired | Notes |
-|---|---|---|
-| `platform_linux.c` | `linux_driver` | Used by the CLI and benchmark |
-| `platform_embedded.c` | `sd_driver` | Used by MCU firmware; requires `sd_driver_init_spi()` before `setup_storage()` |
-
-```c
-// platform_linux.c
-#include "config.h"
-#include "linux_driver.h"
-
-static zinf_ctx_t g_zinf_ctx;
-zinf_ctx_t *zinf_ctx = &g_zinf_ctx;
-// Caller calls linux_driver_set_path() + zinf_ctx_init_defaults() before setup_storage()
+┌────────────────────────────────────────────────────────────────────┐
+│                       Application / RTOS                           │
+│   Bare-metal main loop + ISRs  |  Zephyr threads  |  Linux / CLI   │
+└───────────────┬───────────────────────────────────┬────────────────┘
+                │ zinf_submit / zinf_process        │ zinf_open / zinf_format
+                ▼                                   │ zinf_write_record / scrub
+┌──────────────────────────────────────┐            │
+│   Fixed-Workspace Async Logger       │            │
+│   core/async/zinf_async.{c,h}        │            │
+│   - Zero-malloc ring buffer          │            │
+│   - ISR-safe nonblocking submit      │            │
+│   - Flush boundary isolation         │            │
+│   - Incremental 1-step commit FSM    │            │
+└───────────────┬──────────────────────┘            │
+                ▼                                   ▼
+┌────────────────────────────────────────────────────────────────────┐
+│                          API Layer                                 │
+│   core/api/api.{c,h}   (umbrella header: src/include/zinf.h)       │
+│   zinf_format(), zinf_open(), zinf_open_readonly(),                │
+│   zinf_write_record(), raid_sensor_values(), raid_read(),          │
+│   save_msg(), zinf_check_sector(), zinf_recover_sector(), scrub()  │
+└──────────────────────────────┬─────────────────────────────────────┘
+                               ▼
+┌────────────────────────────────────────────────────────────────────┐
+│                        Storage Engine                              │
+│   core/storage/storage.{c,h}                                       │
+│   - Format v5 alternating CRC32 checkpoints (Slot A / Slot B)      │
+│   - Two-barrier write-ahead commits (sync data -> ckpt -> sync)    │
+│   - 0x82 typed framed records + 0x81 counted + legacy v4 read      │
+│   - RAID-1 mirroring across mirror_offset + majority voting        │
+└───────────┬─────────────────────────────────────────┬──────────────┘
+            ▼                                         ▼
+┌─────────────────────┐                     ┌────────────────────────┐
+│  Helper / CRC32     │                     │  Generated Config      │
+│  core/helper/       │                     │  config.h / config.c   │
+│  zinf_crc32()       │                     │  (from zinf.yaml)      │
+│  driver.h           │                     │  zinf_ctx_t + codecs   │
+└───────────┬─────────┘                     └────────────────────────┘
+            ▼
+┌────────────────────────────────────────────────────────────────────┐
+│                       Driver Interface (driver_t)                  │
+│   init, deinit, read_block, write_block, [read/write_blocks], sync │
+└────┬──────────────────────┬───────────────────────┬────────────────┘
+     ▼                      ▼                       ▼
+┌──────────────────┐ ┌───────────────────────────┐ ┌────────────────┐
+│  Linux Block     │ │  SPI SD Card Core +       │ │  RAM Mock      │
+│  linux_driver.c  │ │  Pin-Configurable Targets │ │  ram_driver.c  │
+│  loop / mmcblk / │ │  - STM32F4 bare-metal     │ │  volatile /    │
+│  SATA & NVMe SSD │ │  - RP2350 (Pico SDK)      │ │  power-loss &  │
+│  (4Kn + fsync)   │ │  - RPi4 spidev + GPIO CS  │ │  torn-write    │
+│                  │ │  - Zephyr SPI + shared bus│ │  fault hooks   │
+└──────────────────┘ └───────────────────────────┘ └────────────────┘
 ```
 
 ---
 
-## RAID Mirroring Design
+## Core Design Principles
 
-### Goal
-Every write produces `mirror_count` independent on-disk copies. If one region degrades, the others can be used for recovery. With 3+ mirrors, majority voting detects bit-rot even when all copies are readable but disagree.
-
-### Mirror Placement
-
-Mirrors are placed at a computed offset, not interleaved:
-
-```
-Physical sector layout:
-
-Sector 0            → Log metadata (primary)
-Sector 1            → Log metadata (secondary)
-Sector 2            → Data chunk 0, Mirror 0
-Sector 3            → Data chunk 1, Mirror 0
-...
-Sector N            → Data chunk N-2, Mirror 0
-Sector N+OFFSET     → Data chunk 0, Mirror 1
-Sector N+1+OFFSET   → Data chunk 1, Mirror 1
-...
-```
-
-### Mirror Offset Computation
-
-`mirror_offset` / `raid_offset` is computed at runtime from the actual device size and stored in `zinf_ctx_t`:
-
-```
-mirror_offset = floor((total_sectors - metadata_sectors) / mirror_count),  min = 8
-```
-
-For a 5 MB device (10240 sectors, mirror_count=2, metadata_sectors=2):
-```
-total_sectors = 10240
-usable        = 10238
-mirror_offset = 5119
-```
-
-### Physical Address Formula
-
-For logical chunk index `i` and mirror index `m` (0-based, `m ∈ {0 … mirror_count-1}`):
-
-```
-physical_sector = base_cursor + i + m * mirror_offset
-```
-
-where `base_cursor = last_log_index + 1`. This formula ensures that copies of the same logical data are placed as far apart as possible on the storage medium, so a localised write fault cannot corrupt more than one mirror simultaneously.
-
-### Majority Voting (3+ mirrors)
-
-`raid_read` collects CRC-valid copies from all mirrors and counts how many match byte-for-byte. A copy wins if it appears more than `mirror_count / 2` times. If no majority is found, `STORAGE_ERR_UNRECOVERABLE` is returned — callers must handle degraded reads explicitly.
+1. **Zero dynamic allocation in embedded paths:** All core storage, synchronous typed writes, and the asynchronous logger operate purely on stack and caller-supplied fixed buffers. The application chooses its exact RAM workspace budget.
+2. **Non-destructive open vs. explicit format:** `zinf_open()` never writes to media. Non-ZINF, corrupted, or legacy Format v4 volumes return explicit error codes (`STORAGE_ERR_INVALID_FORMAT`, `STORAGE_ERR_CORRUPT`, `STORAGE_ERR_UNSUPPORTED_VERSION`) without modifying a single byte. Creating a new volume always requires an explicit `zinf_format()` call.
+3. **Crash-safe durable commits (Format v5):** Every committed batch writes all mirrored data sectors, invokes `driver->sync()` (**Barrier 1**), writes the next CRC32-protected checkpoint into the alternate physical slot (`Slot A` ↔ `Slot B`) with `generation + 1`, and invokes `driver->sync()` (**Barrier 2**) before updating RAM state or acknowledging durable completion.
+4. **Separate RAM acceptance vs. durable completion:** `zinf_submit()` is bounded and nonblocking (safe in ISRs and producer threads). Durable completion is delivered asynchronously via callback and queryable via `zinf_batch_status()` only after Barrier 2 succeeds.
+5. **Single external YAML schema:** Firmware codegen (`tools/zinf_gen.py`) and ZINF Studio decoding read the same `zinf.yaml` schema, supporting mixed record types (`data_types[].id`), optional timestamps (`utc_ms`, `boot_ms`, `utc_us`, `boot_us`), and boot-session tracking across restarts.
 
 ---
 
-## Storage Efficiency
+## RAID Mirroring & Allocation Layout
 
-Because ZINF writes in fixed-size sectors (512 bytes), the last sector of a block may not fill completely if the record size does not divide evenly into the payload size. The maximum waste per write is:
+Mirrors are placed at a runtime-computed stride `mirror_offset` derived from the actual device capacity reported by `driver->init()`:
 
 ```
-max_waste = record_size - 1  [bytes]
+mirror_offset = floor((total_sectors - metadata_sectors) / mirror_count)
+physical_sector(L, m) = L + m * mirror_offset    (m in 0 .. mirror_count - 1)
 ```
 
-**Example — 14-byte record** (`float temp, humidity` + `int16_t ax, ay, az`):
+For the default Format v5 layout (`metadata_sectors = 4`, `mirror_count = 3`):
 
-| Level | Calculation | Result |
-|---|---|---|
-| Records per sector | floor(512 / 14) | 36 records |
-| Useful bytes per sector | 36 × 14 | 504 bytes |
-| Wasted bytes per sector | 512 − 504 | **8 bytes** |
-| Sectors until 1 MiB wasted | 1 048 576 / 8 | 131 072 sectors |
-| Useful data stored by then | 131 072 × 504 B | **≈ 63 MiB** |
-| Storage efficiency | 63 / (63 + 1) | **≈ 98.44 %** |
+```
+Sector 0                  -> Checkpoint Slot A (CRC32, generation G)
+Sector 1                  -> Checkpoint Slot B (CRC32, generation G +/- 1)
+Sectors 2 .. 3            -> Dedicated message log (1,024 bytes)
+Sectors 4 .. 4 + M - 1    -> Data sectors, Mirror 0
+Sectors 4+M .. 4+2*M - 1  -> Data sectors, Mirror 1
+Sectors 4+2M .. 4+3*M - 1 -> Data sectors, Mirror 2
+```
 
-The 1.56 % capacity overhead is the inherent cost of safe, block-based, deterministic writes. The ratio depends on the chosen record size.
+When `mirror_count >= 3`, `raid_read()` performs majority voting across CRC-valid copies (a copy wins if it appears `> mirror_count / 2` times).
 
 ---
 
-## Initialization Sequence
+## Async Commit State Machine
+
+`zinf_process()` advances one incremental I/O step per call across five states:
 
 ```
-1. Platform allocates zinf_ctx_t and sets ctx->driver
-2. zinf_ctx_init_defaults(&ctx) — fills sector_size, mirror_count, metadata_sectors
-3. Compute mirror_offset from device size; set ctx->raid_offset = ctx->mirror_offset
-4. ctx->driver->init(ctx->driver) — opens device, queries size
-5. init_log_sector(&ctx) — zeros and writes log header to sectors 0 and 1
+IDLE
+  │ (sealed batch available)
+  ▼
+WRITE_MIRROR ──► writes 1 physical mirror of 1 packed 0x82 sector per call
+  │ (all mirrors of all batch sectors written; >= 1 mirror succeeded per sector)
+  ▼
+SYNC_DATA    ──► Barrier 1: driver->sync()
+  │
+  ▼
+WRITE_CKPT   ──► writes next alternating Format v5 checkpoint to (1 - active_ckpt_slot)
+  │
+  ▼
+SYNC_CKPT    ──► Barrier 2: driver->sync()
+  │
+  ▼
+COMMITTED    ──► updates ctx, releases workspace bytes, invokes on_complete()
 ```
 
-After this sequence the system is ready to accept write calls.
+- **Bare-metal (Option A):** ISRs and application code call `zinf_submit()` / `zinf_request_flush()`; the main loop calls `zinf_process()`, bounding latency per iteration to one sector write or one sync barrier.
+- **Zephyr RTOS:** `zinf_zephyr_logger_t` runs a dedicated worker thread woken by `k_sem_give()` from `notify_work` and calls `zinf_process()` until `zinf_has_work()` is false.
+- **Medium full (`STORAGE_ERR_FULL`):** Checked before writing any new sector; fails the batch terminally without touching previously committed data or advancing the checkpoint.
 
 ---
 
-## Write Data Flow (Sensor)
+## Shared SPI Bus Architecture
 
-```
-raid_sensor_values(ctx, sensor_t *buf, size_t len)   [api.c]
-  │
-  ├─ serialize all sensors via sensor_t_to_wire() → flat byte buffer
-  │
-  └─ log_raid_u8bit_values(ctx, wire_buf, wire_len, header)   [storage.c]
-       │
-       ├─ log_get_last_sector(ctx) → base_cursor
-       │
-       ├─ for each PAYLOAD_SIZE-byte chunk:
-       │    sector[0]      = header byte
-       │    sector[1:508]  = payload
-       │    sector[508:512] = zinf_crc32(sector[0:508])
-       │
-       ├─ for mirror m in {0 … mirror_count-1}:
-       │    addr = base_cursor + chunk_index + m * mirror_offset
-       │    write_sector(ctx, addr, sector_buf)
-       │         └─ ctx->driver->write_block(addr, buf)   [linux_driver.c]
-       │                └─ pwrite(fd, bounce, offset)
-       │
-       └─ log_set_last_sector(ctx, base_cursor + num_chunks - 1)
-```
-
-## Read Data Flow (RAID)
-
-```
-raid_read(ctx, logical_sector, payload_out)          [api.c]
-  │
-  ├─ for mirror m in {0 … min(mirror_count, MAX_MIRRORS)-1}:
-  │    physical = logical_sector + m * mirror_offset
-  │    read_sector(ctx, physical, sector_buf)
-  │    crc32_check(sector_buf)
-  │    → add to candidates[] if CRC ok
-  │
-  ├─ if mirror_count < 3: return first valid candidate
-  │
-  ├─ majority vote: pick candidate appearing > mirror_count/2 times
-  │
-  └─ if no majority: return STORAGE_ERR_UNRECOVERABLE
-```
+Embedded targets frequently connect both the SD card and SPI sensors to a single SPI controller. `sd_spi_ops_t` provides optional `bus_lock`, `bus_unlock`, and `set_speed` callbacks. Every SD transaction acquires `bus_lock`, runs the full command/data/busy sequence, deasserts SD CS, clocks a trailing `0xFF` byte so the SD card releases MISO (tri-state), and releases `bus_unlock` on every exit path. Companion sensor helpers (`zinf_stm32f4_spi_transfer_device`, `zinf_rp2350_spi_transfer_device`, `zinf_rpi4_spi_transfer_device`, `zinf_zephyr_spi_transfer_sensor`) use the same lock to interleave sensor transfers safely.
 
 ---
 
-## Runtime Context (`zinf_ctx_t`)
+## Startup & Shutdown Lifecycle
 
-All state that was previously global is now encapsulated in `zinf_ctx_t`:
-
-| Field | Type | Description |
-|---|---|---|
-| `driver` | `driver_t *` | Pointer to the active block driver |
-| `sector_size` | `uint32_t` | Bytes per sector (default `SECTOR_SIZE`) |
-| `mirror_count` | `uint8_t` | Number of RAID mirrors (max `MAX_MIRRORS = 5`) |
-| `metadata_sectors` | `uint8_t` | Sectors reserved for log metadata |
-| `mirror_offset` | `uint64_t` | Sector spacing between mirror copies |
-| `log_sector` | `uint64_t` | LBA of the primary metadata sector (default 0) |
-| `raid_offset` | `uint64_t` | Runtime-computed mirror spacing (used by init) |
-| `bad_sectors[]` | `uint64_t[MAX_BAD_SECTORS]` | In-RAM bad-sector blacklist (not persisted; rebuilt by `zinf_scrub()`) |
-| `bad_sector_count` | `uint8_t` | Number of entries currently in `bad_sectors[]` |
+```
+1. Initialize target bus driver (STM32F4 / RP2350 / RPi4 / Zephyr / Linux)
+2. setup_storage(&ctx)              -> driver->init(), defaults, mirror_offset
+3. zinf_open(&ctx)                  -> non-destructive v5 recovery (new boot_session)
+     (or zinf_format(&ctx) explicitly on disposable / unformatted media)
+4. Optional: zinf_scrub(&ctx, ctx.log_sector + ctx.metadata_sectors, ctx.last_sector, &report)
+5. zinf_logger_init(&logger, &cfg)  -> bind caller RAM workspace & completion callback
+6. Runtime: zinf_submit() from producers/ISRs + zinf_process() (or Zephyr worker)
+7. Shutdown / before card removal: zinf_close(&logger) -> drains all accepted batches
+```
